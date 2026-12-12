@@ -56,3 +56,40 @@ jobs:
         with:
           name: NegativeConverter-Windows-installer
           path: dist/*Setup.exe
+
+  release:
+    # Every successful build on main publishes (or refreshes) a public
+    # GitHub Release named after APP_VERSION, with both installers attached.
+    # To release a new version: bump APP_VERSION in negconvert.py, add a
+    # CHANGELOG.md section, and push.
+    needs: [macos, windows]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oP '^APP_VERSION = "\K[^"]+' negconvert.py)
+          TAG="v$VERSION"
+          # release notes = this version's section of CHANGELOG.md
+          awk -v v="$VERSION" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) { found=1; next } }
+            found { print }' CHANGELOG.md > notes.md
+          printf '\n---\nDownload **NegativeConverter-%s-Windows-Setup.exe** for Windows or **NegativeConverter-%s-macOS-arm64.pkg** for Apple Silicon Macs below. Neither is code-signed: on Windows click *More info* then *Run anyway*; on a Mac right-click the .pkg and choose Open.\n' "$VERSION" "$VERSION" >> notes.md
+          ls -la dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.exe dist/*.pkg --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/*.exe dist/*.pkg \
+              --title "Negative Converter $VERSION" --notes-file notes.md --target "$GITHUB_SHA"
+          fi

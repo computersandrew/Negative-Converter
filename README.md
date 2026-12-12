@@ -3,6 +3,8 @@
 Design & development by **Andrew Dieu**, ECSE '29, for the RPI Photo Club, with a little
 help from **Claude** by Anthropic. MIT licensed (see `installer/LICENSE.txt`). What changed in each version: [`CHANGELOG.md`](CHANGELOG.md), also under About → What's New in the app.
 
+**Download:** [latest release](https://github.com/computersandrew/Negative-Converter/releases/latest), with the Windows Setup.exe and the Mac .pkg. No GitHub account needed.
+
 A small film-negative converter for macOS and Windows, modelled on Filmomat
 SmartConvert's workflow: drop in camera scans (RAW or TIFF), get balanced
 positives out, adjust them like a Frontier, and export.
@@ -104,9 +106,10 @@ Both installers open with a welcome page that has the credits, then a
 
 PyInstaller and the installer tools only build for the OS they run on.
 
-- **Easiest:** push this folder to a GitHub repo. The workflow in
-  `.github/workflows/build.yml` builds both installers. Download them from the
-  run's **Artifacts** on the Actions tab.
+- **Easiest:** push to GitHub. The workflow in `.github/workflows/build.yml`
+  builds both installers on every push and publishes them as a public Release
+  named after `APP_VERSION` (an existing release of that version is refreshed).
+  They are also under the run's **Artifacts** on the Actions tab.
 - **On a Mac:** `./build_mac.sh` builds the app and then the `.pkg`, both into `dist/`.
 - **On Windows:** install Inno Setup once (`winget install JRSoftware.InnoSetup`),
   then double-click `build_windows.bat`. That builds the app and the `Setup.exe` into `dist\`.
