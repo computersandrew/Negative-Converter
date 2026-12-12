@@ -34,7 +34,13 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **Contrast / Density / Saturation** | Contrast pivots on the midtones. Higher density = darker print, like an enlarger. |
 | **C / M / Y** | Printer-style filtration, applied as a per-channel midtone curve so black and white stay neutral. C + = more cyan (less red), etc. |
 | **L / R / Mirror** | Rotate and flip. The crop follows the image. |
-| **Edit Crop** | Drag to draw, drag inside to move, aspect presets (3:2, 4:3, 5:4, 7:6, 1:1, 16:9, XPan). Apply recalculates colour. |
+| **Edit Crop** | Drag to draw, drag inside to move, aspect presets (3:2, 4:3, 5:4, 7:6, 1:1, 16:9, XPan). Apply re-reads the colour for the new crop and keeps your C/M/Y trims. |
+| **Roll Analysis** | One reading of film base and colour for the whole roll, so frames shot in the same light match. A roll = the scans in one folder with the same film type. Auto Exposure still evens out brightness per frame (turn it off for one exposure across the roll). Your C/M/Y and Density tweaks stay per frame. |
+| **Pick Film Base** | Click the clear film between frames (O) to measure the film base exactly instead of estimating it from the picture. Refuses clicks on the picture or holder. Shift+O = automatic again. |
+| **Before / After** | Hold \\ to see the frame without your edits, or V for a split view with a draggable divider. |
+| **Contact Sheet** | The roll as numbered frames on Letter / A4 / Tabloid pages, PDF or JPEG, 300 dpi, black or white background. |
+| **Updates** | Checks GitHub for a new release at most once a day and shows an UPDATE button when there is one (turn off in ABOUT). |
+| **Uninstall** | ABOUT › Uninstall… On a Mac also Applications › Utilities › Uninstall Negative Converter; on Windows the usual Apps list. Either can also remove your settings and cache. |
 | **Copy / Paste Settings** | Copy from one frame, then paste onto the selected thumbnails or all the others. You choose what goes across: Tone; Colour adjustments (C/M/Y trims added on top of each image's own Auto WB); Film type; Rotation & flip; Crop. **Lock colour to this frame** instead gives every image this frame's film reading and white balance, for consistent colour across a roll shot in the same light. |
 | **Undo / Redo** | Every adjustment, paste and lock can be undone (Ctrl/Cmd+Z, redo Ctrl/Cmd+Shift+Z). Holding a key counts as one step. |
 | **Skip Image** | Marks the frame "SKIP" and leaves it out of Export All. |
@@ -68,6 +74,9 @@ Press **H** (or F1) in the app for this list.
 | L | Cycle Look |
 | P | Spot Heal |
 | J | Show clipping |
+| \\ (hold) | See the frame without your edits |
+| V | Before / after split view |
+| O / Shift+O | Pick film base / automatic film base |
 | Click / double / triple | Zoom 3× / 10× / 16× |
 | Z / 0 | Cycle zoom / fit |
 | Tab · F7 · F8 | Hide panels: both · thumbnails · controls |
@@ -77,6 +86,7 @@ Press **H** (or F1) in the app for this list.
 | I | About / credits |
 | Cmd/Ctrl+O | Add images |
 | Cmd/Ctrl+E, Cmd/Ctrl+Shift+E | Export selection, export all |
+| Cmd/Ctrl+Shift+P | Contact sheet |
 
 Adjustment keys repeat when held.
 

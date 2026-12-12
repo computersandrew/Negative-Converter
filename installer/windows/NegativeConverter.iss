@@ -74,3 +74,25 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// Uninstalling asks whether to remove the user's settings, saved-edit
+// backups and preview cache too (never the photos or their .negconv.json files).
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  begin
+    if MsgBox('Also remove your {#AppName} settings, saved-edit backups and preview cache?' + #13#10#13#10 +
+              'Keep them if you might install {#AppName} again. Your photos and the .negconv.json ' +
+              'edit files next to them are never touched.',
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    begin
+      DelTree(ExpandConstant('{userappdata}\RPI Photo Club\{#AppName}'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\RPI Photo Club\{#AppName}'), True, True, True);
+      RemoveDir(ExpandConstant('{userappdata}\RPI Photo Club'));
+      RemoveDir(ExpandConstant('{localappdata}\RPI Photo Club'));
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\RPI Photo Club\{#AppName}');
+      RegDeleteKeyWithoutSubkeys(HKEY_CURRENT_USER, 'Software\RPI Photo Club');
+    end;
+  end;
+end;

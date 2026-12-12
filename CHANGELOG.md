@@ -3,6 +3,32 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.3.5 — 2026-12-12
+
+### Added
+- **Roll Analysis** (checkbox under Auto Crop). Reads the film base, density range and colour balance from the whole roll instead of each frame alone, so frames shot in the same light come out matching. A roll is the scans in one folder with the same film type, so two rolls open at once stay separate. Auto Exposure still evens out each frame's brightness; turn it off as well to print the roll at one exposure, as a lab would. Your C/M/Y and Density tweaks stay on top of each frame. Untick it to go back to per-frame readings.
+- **Film-base picker** (Pick Film Base, or O). Click the clear film between frames or along the sprocket edge to measure the film base exactly. The picker shows the whole uncropped negative, and clicks on the picture or the holder are refused with an explanation. With Roll Analysis on, the base applies to the whole roll. Shift+O goes back to automatic. It also copies with Paste Settings → Colour, and is saved with your edits.
+- **Before / after.** Hold `\` to see the frame without your edits (tone, colour, look, dust and healing; crop and rotation stay). Or press **V** (or the Before / After button) for a split view with a draggable divider.
+- **Contact sheet** (Contact Sheet… under Export, or Ctrl/Cmd+Shift+P). Lays the roll out as numbered frames on Letter, A4 or Tabloid pages, as a PDF or one JPEG per page at 300 dpi. You choose the title and a details line, 3–10 columns, portrait or landscape, a black or white background, and frame-number / file-name labels. Cells take the roll's frame shape, so portrait rolls aren't shrunk. Uses the selected thumbnails if you select two or more, otherwise every frame that isn't skipped.
+- **Update notice.** At most once a day, the app asks GitHub for the latest release (one small request; nothing about you or your photos is sent). When there's a newer version, an UPDATE button appears in the top bar with the release notes and a Download link, and **Skip This Version** silences it. ABOUT has **Check for Updates** and a switch to turn automatic checks off.
+- **Uninstalling, done properly.**
+  - Mac: the installer now adds **Uninstall Negative Converter** to Applications › Utilities. It quits the app, removes it (asking for your password), forgets the installer receipt, and offers to remove your settings and preview cache.
+  - Windows: the uninstaller now asks whether to remove your settings, saved-edit backups and preview cache as well.
+  - Every system: **ABOUT › Uninstall…** opens the right uninstaller, or on Linux shows the remove command and can clear your settings and cache.
+  - Your photos and their `.negconv.json` edit files are never touched.
+
+### Fixed
+- Quitting while scans were still loading, a zoom tile was rendering or an update check was running could print "QThread: Destroyed while thread still running" or crash on exit. The app now stops its background work cleanly, and asks first if an export is still running.
+- Straightening a frame with Auto Crop off reset its auto exposure.
+- Applying a crop reset your C/M/Y trims; they're now kept on top of the new reading.
+- Zooming into a frame while the previous frame's full-resolution scan was still loading left the zoom blurry.
+- **Clear Images** now stops scans that are still loading and frees the full-size scan kept for zooming (about 300 MB).
+- The film-base picker and split view close when you change frames, film type or crop.
+
+### Build
+- Every build now also **installs** the Mac .pkg and runs the installed app, checks that the uninstaller is in place, and on Windows does a full silent install → run → uninstall.
+- Updated the build actions to their Node 24 versions, which removes the deprecation warnings.
+
 ## 1.3.0 — 2026-12-12
 
 ### Added

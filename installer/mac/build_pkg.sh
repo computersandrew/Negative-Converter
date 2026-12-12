@@ -18,10 +18,24 @@ rm -rf "$WORK"
 mkdir -p "$WORK/root/Applications" "$WORK/resources"
 ditto "$APP" "$WORK/root/Applications/Negative Converter.app"
 
-# Always install to /Applications (don't "relocate" onto some other copy)
+# The uninstaller: a small AppleScript app in /Applications/Utilities
+UN="$WORK/root/Applications/Utilities/Uninstall Negative Converter.app"
+mkdir -p "$WORK/root/Applications/Utilities"
+osacompile -o "$UN" installer/mac/uninstall.applescript
+ICNS=$(ls "$APP/Contents/Resources/"*.icns 2>/dev/null | head -1 || true)
+[ -n "$ICNS" ] && cp "$ICNS" "$UN/Contents/Resources/applet.icns"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier edu.rpi.photoclub.negconverter.uninstaller" "$UN/Contents/Info.plist" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string edu.rpi.photoclub.negconverter.uninstaller" "$UN/Contents/Info.plist"
+
+# Always install to /Applications (don't "relocate" onto some other copy),
+# for every bundle in the package
 pkgbuild --analyze --root "$WORK/root" "$WORK/component.plist"
-/usr/libexec/PlistBuddy -c "Delete :0:BundleIsRelocatable" "$WORK/component.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$WORK/component.plist"
+i=0
+while /usr/libexec/PlistBuddy -c "Print :$i" "$WORK/component.plist" >/dev/null 2>&1; do
+  /usr/libexec/PlistBuddy -c "Delete :$i:BundleIsRelocatable" "$WORK/component.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :$i:BundleIsRelocatable bool false" "$WORK/component.plist"
+  i=$((i + 1))
+done
 
 pkgbuild --root "$WORK/root" \
          --component-plist "$WORK/component.plist" \

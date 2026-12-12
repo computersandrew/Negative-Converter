@@ -8,8 +8,8 @@ jobs:
   macos:
     runs-on: macos-latest            # Apple Silicon
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install
@@ -26,7 +26,15 @@ jobs:
         run: QT_QPA_PLATFORM=offscreen "dist/Negative Converter.app/Contents/MacOS/Negative Converter" --smoke-test
       - name: Build installer (.pkg)
         run: bash installer/mac/build_pkg.sh
-      - uses: actions/upload-artifact@v4
+      - name: Install test (.pkg installs the app and its uninstaller)
+        run: |
+          sudo installer -pkg dist/*.pkg -target /
+          test -d "/Applications/Negative Converter.app"
+          test -d "/Applications/Utilities/Uninstall Negative Converter.app"
+          pkgutil --pkg-info edu.rpi.photoclub.negconverter
+          QT_QPA_PLATFORM=offscreen "/Applications/Negative Converter.app/Contents/MacOS/Negative Converter" --smoke-test
+          osadecompile "/Applications/Utilities/Uninstall Negative Converter.app" | head -3
+      - uses: actions/upload-artifact@v6
         with:
           name: NegativeConverter-macOS-installer
           path: dist/*.pkg
@@ -34,8 +42,8 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install
@@ -60,7 +68,23 @@ jobs:
         run: |
           python -c "import re;v=re.search(r'APP_VERSION = .([0-9A-Za-z.+-]+)',open('negconvert.py').read()).group(1);open('installer/windows/version.iss','w').write('#define AppVersion \x22'+v+'\x22\n')"
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\windows\NegativeConverter.iss
-      - uses: actions/upload-artifact@v4
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+      - name: Install, run and uninstall test (Setup.exe)
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\*Setup.exe | Select-Object -First 1).FullName
+          $dir = "C:\NCtest"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "install failed: $($p.ExitCode)" }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process "$dir\Negative Converter.exe" -ArgumentList "--smoke-test" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "installed app failed its smoke test" }
+          if (-not (Test-Path "$dir\unins000.exe")) { throw "no uninstaller was installed" }
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path "$dir\Negative Converter.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$dir\Negative Converter.exe") { throw "uninstall left the app behind" }
+          Write-Host "install / run / uninstall OK"
+      - uses: actions/upload-artifact@v6
         with:
           name: NegativeConverter-Windows-installer
           path: dist/*Setup.exe
@@ -68,8 +92,8 @@ jobs:
   linux:
     runs-on: ubuntu-22.04            # older glibc (2.35) so the build runs on more distros
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install
@@ -100,7 +124,7 @@ jobs:
             QT_QPA_PLATFORM=offscreen negative-converter --smoke-test
             test -f /usr/share/applications/negative-converter.desktop
             QT_QPA_PLATFORM=offscreen /dist/*.AppImage --appimage-extract-and-run --smoke-test'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: NegativeConverter-Linux-packages
           path: |
@@ -119,8 +143,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
+from PySide6.QtCore import QEvent, QMarginsF, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QTextBrowser, QMenu,
@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.5"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -112,6 +112,8 @@ class Params:
     angle: float = 0.0        # straighten, degrees counter-clockwise
     dust: str = "off"         # automatic dust removal: off / low / medium / high
     spots: list = field(default_factory=list)   # hand-healed spots [u, v, r] (raw scan coords)
+    base: list | None = None  # picked film base, linear RGB of the clear rebate (None = automatic)
+    base_at: list | None = None   # where it was picked [u, v] (raw scan coords), for the marker
 
 
 @dataclass
@@ -136,6 +138,7 @@ class Frame:
         self.locked: str | None = None    # name of the frame whose colour reading this uses
         self.skip = False
         self.error: str | None = None
+        self.roll_cache = None            # (geometry key, pixel samples) for roll analysis
 
     @property
     def ready(self) -> bool:
@@ -184,6 +187,7 @@ def read_array(path: str, preview: bool):
 
 
 PREVIEW_CACHE_GB = 2.0
+PREVIEW_CACHE_VERSION = 1    # bump when load_preview's output changes
 
 
 def _preview_cache_path(path):
@@ -193,7 +197,7 @@ def _preview_cache_path(path):
         st = os.stat(path)
     except OSError:
         return None
-    key = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{PREVIEW_MAX}"
+    key = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{PREVIEW_MAX}|v{PREVIEW_CACHE_VERSION}"
     base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
     return os.path.join(base or os.path.expanduser("~"), "previews",
                         hashlib.sha1(key.encode("utf-8")).hexdigest()[:24] + ".npy")
@@ -428,6 +432,9 @@ def falloff_at_corner(coef):
 
 
 def _sample(img, inset=0.03, n=250_000):
+    if img.ndim == 2:                      # already a list of pixels (pooled roll samples)
+        step = max(1, img.shape[0] // n)
+        return img[::step].astype(np.float32, copy=False)
     h, w = img.shape[:2]
     my, mx = int(h * inset), int(w * inset)
     s = img[my:h - my if my else h, mx:w - mx if mx else w]
@@ -644,7 +651,10 @@ LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 SLIDE_RANGE = 2.6   # log10 range a slide scan is mapped over
 
 
-def analyze(img, mode: str = "color") -> Levels:
+def analyze(img, mode: str = "color", base=None) -> Levels:
+    """Read the density range. `base` = picked film base (linear RGB): the
+    clear rebate is exactly zero density, so it pins the black point far
+    more reliably than the thinnest part of the picture can."""
     lg = np.log10(np.clip(_sample(img), 1e-6, None))
     if mode == "slide":
         # one white point for all channels keeps the slide's own colour
@@ -660,8 +670,12 @@ def analyze(img, mode: str = "color") -> Levels:
     hi = np.percentile(lg, 99.9, axis=0)
     lo = np.percentile(lg, 0.1, axis=0)
     rng = np.maximum(hi - lo, 0.05)
-    return Levels(hi=(hi + 0.01 * rng).astype(np.float32),
-                  lo=(lo - 0.02 * rng).astype(np.float32))
+    hi = hi + 0.01 * rng
+    if base is not None:
+        hi = np.log10(np.clip(np.asarray(base, np.float64), 1e-6, None)) + 0.003
+        rng = np.maximum(hi - lo, 0.05)
+    return Levels(hi=np.asarray(hi, np.float32),
+                  lo=np.asarray(lo - 0.02 * rng, np.float32))
 
 
 def normalize(img, lv: Levels, invert: bool):
@@ -1102,12 +1116,132 @@ def recalc(frame: Frame):
     Slides and B&W start neutral (C/M/Y 1.00)."""
     p = frame.params
     img = work_image(frame, heal_spots=False)
-    frame.levels = analyze(img, p.mode)
+    frame.levels = analyze(img, p.mode, frame_base(frame))
     cmy = auto_wb(img, frame.levels, p) if p.mode == "color" else (1.0, 1.0, 1.0)
     p.c, p.m, p.y = cmy
     frame.auto_cmy = cmy
     frame.levels.gain = auto_gain(img, frame.levels, p)
     frame.locked = None
+
+
+def before_params(frame):
+    """The frame's settings without your edits: same geometry and reading,
+    default tone, automatic colour, no dust removal or healing."""
+    p = frame.params
+    b = Params(mode=p.mode, rot=p.rot, mirror=p.mirror, crop=p.crop, angle=p.angle,
+               base=p.base, base_at=p.base_at)
+    if p.mode == "color":
+        b.c, b.m, b.y = frame.auto_cmy
+    return b
+
+
+def frame_base(frame):
+    """The picked film base if it applies (not for slides: their rebate is black)."""
+    p = frame.params
+    return p.base if (p.base is not None and p.mode != "slide") else None
+
+
+def relevel(frame: Frame):
+    """Re-read levels and Auto WB but keep the user's C/M/Y trims on top."""
+    p = frame.params
+    trims = (p.c - frame.auto_cmy[0], p.m - frame.auto_cmy[1], p.y - frame.auto_cmy[2])
+    recalc(frame)
+    if p.mode == "color":
+        p.c, p.m, p.y = (round(min(max(a + t, 0.5), 2.0), 2) for a, t in zip(frame.auto_cmy, trims))
+
+
+ROLL = "roll analysis"      # Frame.locked value for frames sharing the roll's reading
+
+
+def analyze_roll(frames, base=None):
+    """One reading for a whole roll: film base, density range, colour balance
+    and exposure from all its frames pooled, so frames shot in the same
+    light print the same (a lab printing the roll at one setting).
+    Returns (Levels, auto C/M/Y)."""
+    mode = frames[0].params.mode
+    pooled = np.concatenate([roll_sample(f, roll_n(frames)) for f in frames])
+    lv = analyze(pooled, mode, base if mode != "slide" else None)
+    p = Params(mode=mode)
+    cmy = auto_wb(pooled, lv, p) if mode == "color" else (1.0, 1.0, 1.0)
+    p.c, p.m, p.y = cmy
+    lv.gain = auto_gain(pooled, lv, p)
+    return lv, tuple(cmy)
+
+
+def roll_n(frames):
+    """Samples per frame for roll analysis (about 600k pixels in all)."""
+    return max(15_000, 600_000 // max(len(frames), 1))
+
+
+def roll_key(frame):
+    """Which roll a frame belongs to: its folder and film type."""
+    return frame.params.mode, os.path.dirname(os.path.abspath(frame.path))
+
+
+def roll_sample(frame, n):
+    """Pixel samples of a frame's picture area, cached until its geometry changes."""
+    p = frame.params
+    key = (id(frame.preview), p.rot, p.mirror, p.angle, tuple(p.crop), n)
+    if frame.roll_cache is None or frame.roll_cache[0] != key:
+        frame.roll_cache = (key, _sample(work_image(frame, heal_spots=False), n=n))
+    return frame.roll_cache[1]
+
+
+def apply_roll(frames, lv, cmy, n=None):
+    """Give frames the roll's reading (film base, density range, colour),
+    keeping each frame's own C/M/Y trims. Exposure: with Auto Exposure on,
+    each frame's brightness is still evened out on top of the roll's
+    reading; with it off the whole roll prints at one exposure, like a lab."""
+    n = n or roll_n(frames)
+    for f in frames:
+        p = f.params
+        trims = (p.c - f.auto_cmy[0], p.m - f.auto_cmy[1], p.y - f.auto_cmy[2]) \
+            if f.levels is not None else (0.0, 0.0, 0.0)
+        f.levels = Levels(hi=lv.hi.copy(), lo=lv.lo.copy(), gain=lv.gain)
+        f.auto_cmy = cmy
+        if p.mode == "color":
+            p.c, p.m, p.y = (round(min(max(a + t, 0.5), 2.0), 2) for a, t in zip(cmy, trims))
+        else:
+            p.c = p.m = p.y = 1.0
+        f.levels.gain = auto_gain(roll_sample(f, n), f.levels, p) if AUTO_EXPOSURE else lv.gain
+        f.locked = ROLL
+
+
+def sample_base(frame, u, v):
+    """Median linear RGB of the working preview around raw-normalized (u, v)."""
+    img = frame.preview
+    H, W = img.shape[:2]
+    r = max(3, int(0.006 * max(H, W)))
+    x, y = int(round(u * (W - 1))), int(round(v * (H - 1)))
+    patch = img[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1].reshape(-1, 3)
+    if patch.size == 0:
+        return None
+    return [float(c) for c in np.median(patch, axis=0)]
+
+
+def check_base_pick(frame, u, v, base):
+    """Why a picked spot can't be the film base, or None if it can.
+    The base is the clear film outside the picture: as thin as the thinnest
+    shadow (so not the holder or the picture's darker parts), and the
+    picture area itself is never base when the frame is cropped."""
+    p = frame.params
+    if tuple(p.crop) != FULL:
+        x, y, _ = raw_to_work(u, v, 0, frame.preview.shape[:2], p)
+        o_h, o_w = (frame.preview.shape[:2] if p.rot % 2 == 0 else frame.preview.shape[1::-1])
+        x0, y0, x1, y1 = crop_box((o_h, o_w), p.crop)
+        pad = 0.01 * max(o_w, o_h)
+        if x0 + pad < x < x1 - pad and y0 + pad < y < y1 - pad:
+            return ("That's inside the picture — click the clear film outside the crop: "
+                    "between frames or along the sprocket edge")
+    img = work_image(frame, heal_spots=False)
+    lv = analyze(img, p.mode)
+    b = np.log10(np.clip(np.asarray(base, np.float64), 1e-6, None))
+    # clear film is never denser than the picture's thinnest shadow (noise allowance 0.05)
+    if float(b.mean()) < float(np.mean(lv.hi)) - 0.06:
+        return ("That spot is denser than the thinnest part of the picture, so it isn't clear "
+                "film base (the holder's edge?). If your holder hides the film between frames, "
+                "leave the base on automatic")
+    return None
 
 
 def snapshot(frame: Frame):
@@ -1373,6 +1507,10 @@ class Loader(QThread):
         self.use_auto_crop = use_auto_crop
         self.mode = mode
         self.lens = lens or {}          # "HxW" -> falloff coef to apply
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
 
     def run(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -1382,7 +1520,7 @@ class Loader(QThread):
         prune_preview_cache()
 
     def _one(self, f):
-        if True:
+        if not self._cancel.is_set():
             try:
                 raw = cached_preview(f.path)
                 f.raw_preview = raw
@@ -1406,6 +1544,98 @@ class Loader(QThread):
             except Exception as e:  # noqa: BLE001
                 f.preview = None
                 self.loaded.emit(f, str(e))
+
+
+REPO = "computersandrew/Negative-Converter"
+RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
+
+
+def version_tuple(v):
+    """'v1.3.10' -> (1, 3, 10); anything unparsable sorts lowest."""
+    import re
+    nums = re.findall(r"\d+", str(v).split("-")[0].split("+")[0])
+    return tuple(int(n) for n in nums[:4]) or (0,)
+
+
+class UpdateChecker(QThread):
+    """Asks GitHub for the latest release (one small HTTPS request; nothing
+    about you or your photos is sent)."""
+    result = Signal(object, object)      # dict(tag, version, url, notes) or None, error or None
+
+    def run(self):
+        import ssl
+        import urllib.request
+        try:
+            try:
+                import certifi
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                ctx = ssl.create_default_context()
+            req = urllib.request.Request(
+                f"https://api.github.com/repos/{REPO}/releases/latest",
+                headers={"Accept": "application/vnd.github+json",
+                         "User-Agent": f"NegativeConverter/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            tag = str(data.get("tag_name", ""))
+            self.result.emit(dict(tag=tag, version=tag.lstrip("vV"),
+                                  url=data.get("html_url") or RELEASES_URL,
+                                  notes=data.get("body") or ""), None)
+        except Exception as e:  # noqa: BLE001 - offline, rate limited, ...
+            self.result.emit(None, str(e))
+
+
+def user_data_dirs():
+    """Folders where the app keeps settings, saved-edit backups and the preview cache."""
+    from PySide6.QtCore import QStandardPaths
+    out = []
+    for loc in (QStandardPaths.StandardLocation.AppDataLocation,
+                QStandardPaths.StandardLocation.AppLocalDataLocation,
+                QStandardPaths.StandardLocation.CacheLocation):
+        d = QStandardPaths.writableLocation(loc)
+        if d and d not in out:
+            out.append(d)
+    return out
+
+
+def remove_user_data(settings):
+    """Delete settings, saved-edit backups and the preview cache. The
+    .negconv.json files next to your scans are left alone."""
+    import shutil
+    settings.clear()
+    settings.sync()
+    path = settings.fileName()
+    if path and os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    for d in user_data_dirs():
+        shutil.rmtree(d, ignore_errors=True)
+        parent = os.path.dirname(d)                 # ".../RPI Photo Club" if now empty
+        try:
+            if os.path.basename(parent) == ORG_NAME and not os.listdir(parent):
+                os.rmdir(parent)
+        except OSError:
+            pass
+
+
+def install_kind():
+    """How this copy was installed: 'source', 'windows', 'mac', 'appimage',
+    'deb', 'rpm' or 'linux'."""
+    if not getattr(sys, "frozen", False):
+        return "source"
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "mac"
+    if os.environ.get("APPIMAGE"):
+        return "appimage"
+    if os.path.realpath(sys.executable).startswith("/opt/negative-converter/"):
+        if os.path.exists("/var/lib/dpkg/info/negative-converter.list"):
+            return "deb"
+        return "rpm"
+    return "linux"
 
 
 def fit_megapixels(w, h, max_mp):
@@ -1781,6 +2011,326 @@ class ExportDialog(QDialog):
                               artist=self.artist.text().strip()))
 
 
+# --------------------------------------------------------------------------
+# Contact sheet
+# --------------------------------------------------------------------------
+
+SHEET_PAGES = {"letter": ("Letter", 8.5, 11.0), "a4": ("A4", 8.27, 11.69),
+               "tabloid": ("Tabloid / 11×17", 11.0, 17.0)}
+SHEET_DPI = 300
+
+
+def sheet_layout(n, cols, page_w, page_h, dpi=SHEET_DPI, cell_ratio=2 / 3):
+    """Pixel layout of a contact sheet page: returns dict with margins,
+    header height, cell size and how many rows fit per page."""
+    m = int(0.4 * dpi)
+    head = int(0.62 * dpi)
+    foot = int(0.25 * dpi)
+    gap = int(0.06 * dpi)
+    label = int(0.16 * dpi)
+    W, H = int(page_w * dpi), int(page_h * dpi)
+    cw = (W - 2 * m - (cols - 1) * gap) / cols
+    ch = cw * cell_ratio + label
+    rows = max(1, int((H - 2 * m - head - foot + gap) // (ch + gap)))
+    per = rows * cols
+    pages = max(1, -(-n // per))
+    return dict(W=W, H=H, m=m, head=head, foot=foot, gap=gap, label=label,
+                cw=cw, ch=ch, img_h=cw * cell_ratio, rows=rows, per=per, pages=pages)
+
+
+def frame_aspect(frame):
+    """Height / width of the frame as cropped and displayed."""
+    H, W = frame.preview.shape[:2]
+    if frame.params.rot % 2:
+        H, W = W, H
+    return (H * frame.params.crop[3]) / max(W * frame.params.crop[2], 1)
+
+
+def sheet_cell_ratio(frames):
+    """Cell shape for a sheet: the roll's typical frame shape (portrait rolls
+    get tall cells so their frames aren't shrunk)."""
+    if not frames:
+        return 2 / 3
+    return float(min(max(np.median([frame_aspect(f) for f in frames]), 0.45), 1.6))
+
+
+def frame_print(frame, max_side):
+    """The frame as converted (crop, healing and all), max_side px long."""
+    out = render_u8(work_image(frame), frame.levels, frame.params)
+    q = to_qimage(out)
+    if max(q.width(), q.height()) > max_side:
+        q = q.scaled(max_side, max_side, Qt.AspectRatioMode.KeepAspectRatio,
+                     Qt.TransformationMode.SmoothTransformation)
+    return q
+
+
+def paint_sheet_page(painter, L, items, page_no, opts):
+    """items: [(number, name, QImage)] for this page."""
+    dark = opts["background"] == "black"
+    bg, fg, mut = (QColor("#111111"), QColor("#F2F2F2"), QColor("#9A9A9A")) if dark else \
+        (QColor("#FFFFFF"), QColor("#111111"), QColor("#6B6B6B"))
+    W, H, m = L["W"], L["H"], L["m"]
+    painter.fillRect(QRectF(0, 0, W, H), bg)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+    def font(px, bold=False):
+        f = QFont()
+        f.setFamilies(FONT_STACK)
+        f.setPixelSize(max(6, int(px)))
+        f.setBold(bold)
+        return f
+    dpi = SHEET_DPI
+    # header: title, details, accent rule
+    painter.setPen(fg)
+    painter.setFont(font(0.2 * dpi, True))
+    painter.drawText(QRectF(m, m, W - 2 * m, 0.28 * dpi),
+                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, opts["title"])
+    painter.setFont(font(0.085 * dpi))
+    painter.setPen(mut)
+    right = opts["subtitle"] + (f"   ·   page {page_no + 1} of {L['pages']}" if L["pages"] > 1 else "")
+    painter.drawText(QRectF(m, m, W - 2 * m, 0.28 * dpi),
+                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right)
+    painter.fillRect(QRectF(m, m + 0.36 * dpi, W - 2 * m, max(2, 0.018 * dpi)), QColor(opts["accent"]))
+    # frames
+    top = m + L["head"]
+    painter.setFont(font(0.075 * dpi))
+    for i, (num, name, img) in enumerate(items):
+        r, c = divmod(i, opts["cols"])
+        x = m + c * (L["cw"] + L["gap"])
+        y = top + r * (L["ch"] + L["gap"])
+        if img is not None and not img.isNull():
+            s = min(L["cw"] / img.width(), L["img_h"] / img.height())
+            w, h = img.width() * s, img.height() * s
+            painter.drawImage(QRectF(x + (L["cw"] - w) / 2, y + (L["img_h"] - h) / 2, w, h), img)
+        if opts["labels"]:
+            painter.setPen(fg)
+            lab = f"{num:02d}" + (f"   {name}" if opts["names"] else "")
+            painter.drawText(QRectF(x, y + L["img_h"] + 0.02 * dpi, L["cw"], L["label"]),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                             painter.fontMetrics().elidedText(lab, Qt.TextElideMode.ElideMiddle, int(L["cw"])))
+    # footer
+    painter.setPen(mut)
+    painter.setFont(font(0.07 * dpi))
+    painter.drawText(QRectF(m, H - m - L["foot"] + 0.05 * dpi, W - 2 * m, L["foot"]),
+                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+                     f"{ORG_NAME}  ·  {APP_NAME} {APP_VERSION}")
+    painter.drawText(QRectF(m, H - m - L["foot"] + 0.05 * dpi, W - 2 * m, L["foot"]),
+                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                     datetime.now().strftime("%Y-%m-%d"))
+
+
+def make_contact_sheet(frames, path_base, opts, progress=None):
+    """Render the frames onto contact sheet page(s). opts: title, subtitle,
+    cols, page, landscape, background, labels, names, fmt ("pdf"/"jpg"),
+    accent. Returns the list of files written. progress(i) may return False
+    to cancel."""
+    from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter
+    _, pw, ph = SHEET_PAGES[opts["page"]]
+    if opts["landscape"]:
+        pw, ph = ph, pw
+    L = sheet_layout(len(frames), opts["cols"], pw, ph, cell_ratio=sheet_cell_ratio(frames))
+    side = int(max(L["cw"], L["img_h"]) * 1.15)
+    items = []
+    for i, f in enumerate(frames):
+        if progress and progress(i) is False:
+            return []
+        items.append((i + 1, f.name, frame_print(f, side)))
+    pages = [items[k:k + L["per"]] for k in range(0, len(items), L["per"])] or [[]]
+    written = []
+    if opts["fmt"] == "pdf":
+        path = path_base + ".pdf"
+        pdf = QPdfWriter(path)
+        pdf.setResolution(SHEET_DPI)
+        size = {"letter": QPageSize.PageSizeId.Letter, "a4": QPageSize.PageSizeId.A4,
+                "tabloid": QPageSize.PageSizeId.Tabloid}[opts["page"]]
+        pdf.setPageLayout(QPageLayout(QPageSize(size), QPageLayout.Orientation.Landscape
+                                      if opts["landscape"] else QPageLayout.Orientation.Portrait,
+                                      QMarginsF(0, 0, 0, 0)))
+        pdf.setTitle(opts["title"])
+        pdf.setCreator(f"{APP_NAME} {APP_VERSION}")
+        painter = QPainter(pdf)
+        # map our 300-dpi layout onto the device whatever its exact pixel size
+        sx = pdf.width() / L["W"]
+        for n, page in enumerate(pages):
+            if n:
+                pdf.newPage()
+            painter.resetTransform()
+            painter.scale(sx, sx)
+            paint_sheet_page(painter, L, page, n, opts)
+        painter.end()
+        written.append(path)
+    else:
+        for n, page in enumerate(pages):
+            img = QImage(L["W"], L["H"], QImage.Format.Format_RGB888)
+            painter = QPainter(img)
+            paint_sheet_page(painter, L, page, n, opts)
+            painter.end()
+            path = path_base + (f" {n + 1}" if len(pages) > 1 else "") + ".jpg"
+            img.setDotsPerMeterX(int(SHEET_DPI / 0.0254))
+            img.setDotsPerMeterY(int(SHEET_DPI / 0.0254))
+            if not img.save(path, "JPG", 92):
+                raise OSError(f"couldn't write {path}")
+            written.append(path)
+    return written
+
+
+class ContactSheetDialog(QDialog):
+    """Title, layout and format of a contact sheet."""
+
+    def __init__(self, parent, count, default_dir, default_title, settings, cell_ratio=2 / 3):
+        super().__init__(parent)
+        self.settings = settings
+        self.cell_ratio = cell_ratio
+        self.setWindowTitle("Contact Sheet")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(14)
+        head = QLabel(f"Contact sheet of {count} image{'s' if count != 1 else ''}")
+        head.setObjectName("dlghead")
+        lay.addWidget(head)
+        bar = QFrame()
+        bar.setObjectName("redrule")
+        lay.addWidget(bar)
+        g = QGridLayout()
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(12)
+        lay.addLayout(g)
+        lab = ExportDialog._lab
+
+        g.addWidget(lab("Title"), 0, 0)
+        self.title = QLineEdit(default_title)
+        g.addWidget(self.title, 0, 1, 1, 2)
+        g.addWidget(lab("Details"), 1, 0)
+        self.subtitle = QLineEdit(settings.value("cs_sub", ""))
+        self.subtitle.setPlaceholderText("e.g. Portra 400 · Pentax K1000 · Troy, NY")
+        g.addWidget(self.subtitle, 1, 1, 1, 2)
+
+        g.addWidget(lab("Format"), 2, 0)
+        self.fmt = QComboBox()
+        self.fmt.addItem("PDF", "pdf")
+        self.fmt.addItem("JPEG (one per page)", "jpg")
+        self.fmt.setCurrentIndex(max(0, self.fmt.findData(settings.value("cs_fmt", "pdf"))))
+        g.addWidget(self.fmt, 2, 1, 1, 2)
+
+        g.addWidget(lab("Page"), 3, 0)
+        self.page = QComboBox()
+        for k, (name, _, _) in SHEET_PAGES.items():
+            self.page.addItem(name, k)
+        self.page.setCurrentIndex(max(0, self.page.findData(settings.value("cs_page", "letter"))))
+        g.addWidget(self.page, 3, 1)
+        self.landscape = QCheckBox("Landscape")
+        self.landscape.setChecked(settings.value("cs_land", False, type=bool))
+        g.addWidget(self.landscape, 3, 2)
+
+        g.addWidget(lab("Columns"), 4, 0)
+        self.cols = QComboBox()
+        for n in range(3, 11):
+            self.cols.addItem(str(n), n)
+        cols = settings.value("cs_cols", 0, type=int)
+        if not cols:      # first sheet: fewest columns that fit the roll on one Letter page
+            cols = next((c for c in range(5, 9)
+                         if sheet_layout(count, c, 8.5, 11.0, cell_ratio=cell_ratio)["pages"] == 1), 6)
+        self.cols.setCurrentIndex(max(0, self.cols.findData(cols)))
+        g.addWidget(self.cols, 4, 1)
+        self.fit = QLabel()
+        self.fit.setObjectName("muted")
+        g.addWidget(self.fit, 4, 2)
+
+        g.addWidget(lab("Background"), 5, 0)
+        self.bg = QComboBox()
+        self.bg.addItem("Black (like film)", "black")
+        self.bg.addItem("White (saves ink)", "white")
+        self.bg.setCurrentIndex(max(0, self.bg.findData(settings.value("cs_bg", "black"))))
+        g.addWidget(self.bg, 5, 1, 1, 2)
+
+        g.addWidget(lab("Labels"), 6, 0)
+        self.labels = QCheckBox("Frame numbers")
+        self.labels.setChecked(settings.value("cs_labels", True, type=bool))
+        self.names = QCheckBox("File names")
+        self.names.setChecked(settings.value("cs_names", True, type=bool))
+        g.addWidget(self.labels, 6, 1)
+        g.addWidget(self.names, 6, 2)
+        self.labels.toggled.connect(self.names.setEnabled)
+        self.names.setEnabled(self.labels.isChecked())
+
+        g.addWidget(lab("Save in"), 7, 0)
+        self.dir = QLineEdit(default_dir)
+        g.addWidget(self.dir, 7, 1)
+        g.addWidget(button("Choose…", self._browse), 7, 2)
+        self.open_after = QCheckBox("Open when done")
+        self.open_after.setChecked(settings.value("cs_open", True, type=bool))
+        g.addWidget(self.open_after, 8, 1, 1, 2)
+        g.setColumnStretch(1, 1)
+
+        self.count = count
+        for w in (self.page, self.cols):
+            w.currentIndexChanged.connect(self._update_fit)
+        self.landscape.toggled.connect(self._update_fit)
+        self._update_fit()
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("Cancel", self.reject)
+        ok = button("Make Sheet", self.accept, "primary")
+        ok.setDefault(True)
+        cancel.setFixedWidth(110)
+        ok.setFixedWidth(120)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        lay.addSpacing(6)
+        lay.addLayout(row)
+
+    def _update_fit(self):
+        _, pw, ph = SHEET_PAGES[self.page.currentData()]
+        if self.landscape.isChecked():
+            pw, ph = ph, pw
+        L = sheet_layout(self.count, self.cols.currentData(), pw, ph, cell_ratio=self.cell_ratio)
+        pages = L["pages"]
+        self.fit.setText(f"{L['per']} per page · {pages} page{'s' if pages != 1 else ''}")
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Save contact sheet in", self.dir.text())
+        if d:
+            self.dir.setText(d)
+
+    def accept(self):
+        if not os.path.isdir(self.dir.text().strip()):
+            QMessageBox.warning(self, "Contact Sheet", "Choose a folder that exists to save in.")
+            return
+        s = self.settings
+        s.setValue("cs_sub", self.subtitle.text().strip())
+        s.setValue("cs_fmt", self.fmt.currentData())
+        s.setValue("cs_page", self.page.currentData())
+        s.setValue("cs_land", self.landscape.isChecked())
+        s.setValue("cs_cols", self.cols.currentData())
+        s.setValue("cs_bg", self.bg.currentData())
+        s.setValue("cs_labels", self.labels.isChecked())
+        s.setValue("cs_names", self.names.isChecked())
+        s.setValue("cs_open", self.open_after.isChecked())
+        super().accept()
+
+    def path_base(self):
+        title = self.title.text().strip() or "Contact sheet"
+        name = "".join(ch for ch in title if ch.isalnum() or ch in " ._-").strip() or "Contact sheet"
+        base = os.path.join(self.dir.text().strip(), f"{name} contact sheet")
+        cand, n = base, 2
+        ext = "." + self.fmt.currentData()
+        while os.path.exists(cand + ext) or os.path.exists(cand + " 1" + ext):
+            cand = f"{base} {n}"
+            n += 1
+        return cand
+
+    def options(self):
+        return dict(title=self.title.text().strip() or "Contact sheet",
+                    subtitle=self.subtitle.text().strip(), cols=self.cols.currentData(),
+                    page=self.page.currentData(), landscape=self.landscape.isChecked(),
+                    background=self.bg.currentData(), labels=self.labels.isChecked(),
+                    names=self.names.isChecked() and self.labels.isChecked(),
+                    fmt=self.fmt.currentData(), accent=RPI_RED)
+
+
 class PasteDialog(QDialog):
     """Choose which settings to paste, and onto which images."""
 
@@ -1873,6 +2423,7 @@ class ImageView(QWidget):
     cropEdited = Signal()
     healAdd = Signal(float, float, float)      # x, y, radius in image pixels
     healRemove = Signal(float, float)
+    basePicked = Signal(float, float)          # x, y in image pixels (film-base picker)
     viewChanged = Signal()                     # zoom or pan changed
     ZOOMS = {1: 3.0, 2: 10.0, 3: 16.0}         # single / double / triple click
 
@@ -1898,6 +2449,12 @@ class ImageView(QWidget):
         self.crop = FULL
         self.ratio: float | None = None
         self._drag = None
+        self.pick_mode = False                 # film-base picker
+        self.base_marker = None                # (x, y) image px of the picked base
+        self.before_pix: QPixmap | None = None  # the frame without your edits
+        self.show_before = False               # held \ : whole view shows "before"
+        self.split: float | None = None        # before/after divider, fraction of image width
+        self._split_drag = False
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -1992,6 +2549,33 @@ class ImageView(QWidget):
             p.drawPixmap(QRectF(r.x() + bx0 * r.width(), r.y() + by0 * r.height(),
                                 (bx1 - bx0) * r.width(), (by1 - by0) * r.height()),
                          hp, QRectF(hp.rect()))
+        if self.before_pix is not None and (self.show_before or self.split is not None):
+            p.save()
+            if not self.show_before:
+                sx = r.x() + self.split * r.width()
+                p.setClipRect(QRectF(0, 0, max(0.0, sx), self.height()))
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.zoom < 6)
+            p.drawPixmap(r, self.before_pix, QRectF(self.before_pix.rect()))
+            p.restore()
+            self._label(p, r, "BEFORE", left=True)
+            if self.split is not None and not self.show_before:
+                sx = r.x() + self.split * r.width()
+                p.setPen(QPen(QColor(255, 255, 255, 220), 2))
+                top, bot = max(r.top(), 0), min(r.bottom(), self.height())
+                p.drawLine(QPointF(sx, top), QPointF(sx, bot))
+                p.setBrush(QColor(accent()))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRect(QRectF(sx - 5, (top + bot) / 2 - 18, 10, 36))
+                self._label(p, r, "AFTER", left=False)
+        if self.base_marker is not None and (self.pick_mode or self.crop_mode):
+            k = r.width() / self._pix.width()
+            bx, by = r.x() + self.base_marker[0] * k, r.y() + self.base_marker[1] * k
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 200), 4))
+            p.drawEllipse(QPointF(bx, by), 9, 9)
+            p.setPen(QPen(QColor(accent()), 2))
+            p.drawEllipse(QPointF(bx, by), 9, 9)
         if self.zoom > 1.0:
             p.setPen(QColor(TEXT))
             p.fillRect(QRectF(10, 10, 64, 24), QColor(0, 0, 0, 150))
@@ -2027,6 +2611,21 @@ class ImageView(QWidget):
                 p.setPen(QPen(QColor(accent()), 2))
                 p.drawEllipse(QRectF(cx - rad, cy - rad, 2 * rad, 2 * rad))
 
+    def _label(self, p, r, text, left):
+        fm = p.fontMetrics()
+        w = fm.horizontalAdvance(text) + 16
+        x = max(r.x(), 0) + 10 if left else min(r.right(), self.width()) - w - 10
+        y = max(r.y(), 0) + (44 if self.zoom > 1.0 and left else 10)
+        p.fillRect(QRectF(x, y, w, 22), QColor(0, 0, 0, 160))
+        p.setPen(QColor(TEXT))
+        p.drawText(QRectF(x, y, w, 22), Qt.AlignmentFlag.AlignCenter, text)
+
+    def _near_split(self, pos):
+        if self.split is None or self.show_before or not self._pix:
+            return False
+        r = self.image_rect()
+        return abs(pos.x() - (r.x() + self.split * r.width())) <= 10 and r.top() <= pos.y() <= r.bottom()
+
     # --- healing brush ---
     def _to_image(self, pos):
         r = self.image_rect()
@@ -2054,6 +2653,15 @@ class ImageView(QWidget):
         return min(max(nx, 0.0), 1.0), min(max(ny, 0.0), 1.0)
 
     def mousePressEvent(self, e):
+        if self.pick_mode and self._pix:
+            if e.button() == Qt.MouseButton.LeftButton:
+                x, y = self._to_image(e.position())
+                if 0 <= x < self._pix.width() and 0 <= y < self._pix.height():
+                    self.basePicked.emit(x, y)
+            return
+        if self._near_split(e.position()) and e.button() == Qt.MouseButton.LeftButton:
+            self._split_drag = True
+            return
         if self.heal_mode and self._pix:
             x, y = self._to_image(e.position())
             if not (0 <= x < self._pix.width() and 0 <= y < self._pix.height()):
@@ -2078,6 +2686,16 @@ class ImageView(QWidget):
             self._drag = ("new", nx, ny, self.crop)
 
     def mouseMoveEvent(self, e):
+        if self._split_drag:
+            r = self.image_rect()
+            self.split = min(max((e.position().x() - r.x()) / max(r.width(), 1), 0.0), 1.0)
+            self.update()
+            return
+        if self.pick_mode:
+            return
+        if self._press is None and not self._drag and not self.heal_mode and not self.crop_mode:
+            self.setCursor(Qt.CursorShape.SizeHorCursor if self._near_split(e.position())
+                           else Qt.CursorShape.ArrowCursor)
         if self.heal_mode:
             self._cursor = e.position()
             self.update()
@@ -2110,6 +2728,9 @@ class ImageView(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._split_drag:
+            self._split_drag = False
+            return
         if self._press is not None:
             self._press = None
             if self._panned:
@@ -2281,11 +2902,20 @@ class MainWindow(QMainWindow):
         self._thumb_timer = QTimer(self, singleShot=True, interval=250)
         self._thumb_timer.timeout.connect(lambda: self._update_thumb(self.current()))
 
+        self.base_mode = False              # film-base picker active
+        self._roll_timer = QTimer(self, singleShot=True, interval=300)
+        self._roll_timer.timeout.connect(self._apply_roll)
+        self._updater = None
+        self.update_info = None
+
         self.setWindowTitle(f"{ORG_NAME} — {APP_NAME}")
         self.setAcceptDrops(True)
         self._build_ui()
         self._update_controls()
         self.resize(1440, 960)
+        QApplication.instance().installEventFilter(self)     # hold \ for "before"
+        self._restore_update_banner()
+        QTimer.singleShot(2500, self._maybe_check_updates)
         if not self.settings.value("rightpane", True, type=bool):
             self.toggle_pane("right")
         self._thumbs_toggled(self.cb_thumbs.isChecked())
@@ -2316,6 +2946,11 @@ class MainWindow(QMainWindow):
         self.count_label.setObjectName("brandsub")
         bl.addWidget(self.count_label)
         bl.addSpacing(18)
+        self.update_btn = button("", self.show_update, "brandbtn")
+        self.update_btn.setVisible(False)
+        self.update_btn.setToolTip("A newer version is out — click for what's new and the download")
+        bl.addWidget(self.update_btn)
+        bl.addSpacing(8)
         self.theme_btn = button("THEME", self.show_theme_menu, "brandbtn")
         bl.addWidget(self.theme_btn)
         bl.addSpacing(8)
@@ -2385,6 +3020,7 @@ class MainWindow(QMainWindow):
         self.view = ImageView()
         self.view.healAdd.connect(self._heal_add)
         self.view.healRemove.connect(self._heal_remove)
+        self.view.basePicked.connect(self._base_picked)
         self.view.viewChanged.connect(lambda: self._tile_timer.start())
         center.addWidget(self.view, 1)
         crow = QHBoxLayout()
@@ -2403,6 +3039,12 @@ class MainWindow(QMainWindow):
         self.crop_cancel.setVisible(False)
         self.crop_cancel.setFixedWidth(110)
         crow.addWidget(self.crop_cancel)
+        self.compare_btn = button("Before / After", self.toggle_split)
+        self.compare_btn.setCheckable(True)
+        self.compare_btn.setFixedWidth(150)
+        self.compare_btn.setToolTip("Split view: your edits on the right, without them on the left. "
+                                    "Drag the divider. (V; hold \\ to see the whole frame before)")
+        crow.addWidget(self.compare_btn)
         center.addLayout(crow)
         body.addLayout(center, 1)
 
@@ -2543,6 +3185,22 @@ class MainWindow(QMainWindow):
                                  "right-click (or Alt-click) a spot to undo it (P)")
         h.addWidget(self.heal_btn, 1)
         g.addLayout(h, 2, 0, 1, 2)
+        self.cb_roll = QCheckBox("Roll Analysis")
+        self.cb_roll.setChecked(self.settings.value("rollanalysis", False, type=bool))
+        self.cb_roll.setToolTip("Read the film base and colour balance from the whole roll instead of "
+                                "each frame alone, so frames shot in the same light come out matching. "
+                                "A roll = the scans in one folder with the same film type. Auto Exposure "
+                                "still evens out each frame's brightness; turn it off to print the roll "
+                                "at one exposure, like a lab. Your C/M/Y and Density tweaks still apply.")
+        self.cb_roll.toggled.connect(self._roll_toggled)
+        self.base_btn = button("Pick Film Base", self.toggle_base_pick)
+        self.base_btn.setCheckable(True)
+        self.base_btn.setToolTip("Click the clear film between frames or along the edge to measure the "
+                                 "film base exactly — more accurate colour, especially on thin "
+                                 "negatives. Applies to the whole roll when Roll Analysis is on. "
+                                 "(O; Shift+O goes back to automatic)")
+        g.addWidget(self.cb_roll, 3, 0)
+        g.addWidget(self.base_btn, 3, 1)
         side.addWidget(p5)
 
         side.addStretch(1)
@@ -2554,6 +3212,7 @@ class MainWindow(QMainWindow):
         g.addWidget(self.prev_btn, 0, 0); g.addWidget(self.next_btn, 0, 1)
         g.addWidget(button("Export Selection", self.export_selection), 1, 0)
         g.addWidget(button("Export All", self.export_all), 1, 1)
+        g.addWidget(button("Contact Sheet…", self.contact_sheet), 2, 0, 1, 2)
         rcol.addWidget(p6)
 
         self.setCentralWidget(root)
@@ -2577,6 +3236,9 @@ class MainWindow(QMainWindow):
         ("L", "Cycle Look (Standard / Frontier / Soft)"),
         ("P", "Spot Heal (click dust · scroll = size · right-click = undo)"),
         ("J", "Show clipping (red = highlights, blue = shadows)"),
+        ("\\  (hold)", "See the frame without your edits"),
+        ("V", "Before / after split view (drag the divider)"),
+        ("O  /  Shift+O", "Pick film base / back to automatic"),
         ("Click / double / triple", "Zoom 3× / 10× / 16× (click again to fit, drag to pan)"),
         ("Z  /  0", "Cycle zoom / fit"),
         ("Tab  ·  F7  ·  F8", "Hide panels: both · thumbnails · controls"),
@@ -2590,6 +3252,7 @@ class MainWindow(QMainWindow):
         ("Page Down  /  Page Up", "Next / previous image"),
         ("Ctrl+O", "Add images"),
         ("Ctrl+E  /  Ctrl+Shift+E", "Export selection / export all"),
+        ("Ctrl+Shift+P", "Contact sheet"),
         ("H  or  F1", "This list"),
         ("I", "About"),
     ]
@@ -2617,8 +3280,13 @@ class MainWindow(QMainWindow):
         key(Qt.Key.Key_Return, self.toggle_crop)
         key(Qt.Key.Key_Enter, self.toggle_crop)
         key(Qt.Key.Key_Escape, lambda: (self.crop_mode and self.cancel_crop()) or
+            (self.base_mode and self.toggle_base_pick(False)) or
             (self.view.heal_mode and self.toggle_heal(False)) or
             (self.view.zoom > 1.0 and self.zoom_fit()))
+        key("O", self.toggle_base_pick)
+        key("Shift+O", self.clear_base)
+        key("V", self.toggle_split)
+        key("Ctrl+Shift+P", self.contact_sheet)
         key("B", self.auto_wb)
         key("N", self.recalc)
         key("X", self.toggle_skip)
@@ -2668,10 +3336,22 @@ class MainWindow(QMainWindow):
             f"Built with Qt for Python, LibRaw/rawpy, NumPy, tifffile and Pillow.<br>"
             f"MIT License.</p>")
         whats_new = box.addButton("What's New", QMessageBox.ButtonRole.ActionRole)
+        check = box.addButton("Check for Updates", QMessageBox.ButtonRole.ActionRole)
+        unins = box.addButton("Uninstall…", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Ok)
+        auto = QCheckBox("Check for updates automatically")
+        auto.setToolTip("Once a day at most: asks GitHub for the latest release. "
+                        "Nothing about you or your photos is sent.")
+        auto.setChecked(self.settings.value("upd/auto", True, type=bool))
+        box.setCheckBox(auto)
         box.exec()
+        self.settings.setValue("upd/auto", auto.isChecked())
         if box.clickedButton() is whats_new:
             self.show_changelog()
+        elif box.clickedButton() is check:
+            self.check_updates(manual=True)
+        elif box.clickedButton() is unins:
+            self.uninstall()
 
     def show_changelog(self):
         here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -2762,8 +3442,28 @@ class MainWindow(QMainWindow):
             self.view.set_pixmap(None)
             return
         p = f.params
+        if self.base_mode:                       # show the scan itself, uncropped
+            work = work_image(f, crop=False, heal_spots=False)
+            ref = float(np.percentile(work[::4, ::4], 99.7)) or 1.0
+            neg = (_srgb(np.clip(work / np.float32(ref), 0, 1)) * 255 + 0.5).astype(np.uint8)
+            self.view.before_pix = None
+            self.view.base_marker = None
+            if p.base_at:
+                x, y, _ = raw_to_work(p.base_at[0], p.base_at[1], 0, f.preview.shape[:2], p)
+                self.view.base_marker = (x, y)
+            self.view.set_pixmap(QPixmap.fromImage(to_qimage(np.ascontiguousarray(neg))))
+            return
         work = work_image(f, crop=not self.crop_mode)
         out = render_u8(work, f.levels, p)
+        if (self.view.show_before or self.view.split is not None) and not self.crop_mode:
+            before = work_image(f, crop=True, heal_spots=False)
+            self.view.before_pix = QPixmap.fromImage(to_qimage(render_u8(before, f.levels, before_params(f))))
+        else:
+            self.view.before_pix = None
+        self.view.base_marker = None
+        if self.crop_mode and p.base_at:
+            x, y, _ = raw_to_work(p.base_at[0], p.base_at[1], 0, f.preview.shape[:2], p)
+            self.view.base_marker = (x, y)
         # histogram + clipping
         sm = out[::2, ::2].reshape(-1, 3)
         hist = np.stack([np.bincount(sm[:, c] >> 2, minlength=64) for c in range(3)]).astype(np.float32)
@@ -2789,8 +3489,12 @@ class MainWindow(QMainWindow):
             t = f"Image {self.cur + 1} of {n}: {f.name}"
             if f.skip:
                 t += "   —   SKIPPED"
-            if f.locked:
+            if f.locked == ROLL:
+                t += "   ·   roll analysis"
+            elif f.locked:
                 t += f"   ·   colour locked to {f.locked}"
+            if f.params.base is not None and f.params.mode != "slide":
+                t += "   ·   film base picked"
             self.title.setText(t)
         else:
             self.title.setText("No images")
@@ -2807,6 +3511,10 @@ class MainWindow(QMainWindow):
         self.tabs.blockSignals(False)
         self._apply_mode_ui(mode)
         self.paste_btn.setEnabled(self.clipboard is not None)
+        self.base_btn.setEnabled(mode != "slide")
+        self.base_btn.setChecked(self.base_mode)
+        self.base_btn.setText("Film Base ✓" if (f and p.base is not None and mode != "slide")
+                              else "Pick Film Base")
         self.skip_btn.setText("Unskip Image" if f and f.skip else "Skip Image")
         self.angle_label.setText(f"{p.angle:+.1f}°" if p.angle else "0.0°")
         for combo, val in ((self.look, p.look), (self.dust, p.dust)):
@@ -2882,14 +3590,22 @@ class MainWindow(QMainWindow):
         loader = Loader(new, self.cb_autocrop.isChecked(), self.default_mode,
                         dict(self.lens) if self.cb_lens.isChecked() else {})
         loader.loaded.connect(self._on_loaded)
-        loader.finished.connect(lambda l=loader: self.loaders.remove(l) if l in self.loaders else None)
-        loader.finished.connect(self._learn_lens)
+        loader.finished.connect(self._loader_finished)
         self.loaders.append(loader)
         loader.start()
         if self.cur < 0:
             self.thumbs.setCurrentRow(len(self.frames) - len(new))
         self._update_controls()
         self.status(f"Loading {len(new)} image{'s' if len(new) != 1 else ''}…")
+
+    def _loader_finished(self):
+        """A batch finished loading (runs on the main thread)."""
+        ld = self.sender()
+        if ld in self.loaders:
+            self.loaders.remove(ld)
+        self._learn_lens()
+        if self.cb_roll.isChecked():
+            self._roll_timer.start()
 
     def _on_loaded(self, f: Frame, err):
         if f not in self.frames:
@@ -2907,6 +3623,12 @@ class MainWindow(QMainWindow):
         self.save_edits()
         if self.crop_mode:
             self.cancel_crop()
+        if self.base_mode:
+            self.toggle_base_pick(False)
+        for ld in self.loaders:
+            ld.cancel()                   # stop decoding scans nobody will see
+        self._full = None                 # free the full-size scan kept for zooming
+        self.view.reset_zoom()
         self.frames = []
         self.cur = -1
         self.undo_stack.clear()
@@ -2927,6 +3649,8 @@ class MainWindow(QMainWindow):
     def select(self, row):
         if self.crop_mode:
             self.cancel_crop()
+        if self.base_mode:
+            self.toggle_base_pick(False)
         if self.view.heal_mode:
             self.view.spots_px = []
         self.view.reset_zoom()
@@ -2999,7 +3723,8 @@ class MainWindow(QMainWindow):
         self._push_undo([f])
         img = work_image(f, heal_spots=False)
         p.c, p.m, p.y = auto_wb(img, f.levels, p)
-        f.auto_cmy = (p.c, p.m, p.y)
+        if f.locked != ROLL:          # on a roll the difference stays a trim of this frame
+            f.auto_cmy = (p.c, p.m, p.y)
         self.schedule_refresh()
 
     def recalc(self):
@@ -3008,7 +3733,9 @@ class MainWindow(QMainWindow):
             return
         self._push_undo([f])
         recalc(f)
-        self.status("Recalculated levels and white balance for the current crop")
+        self._reroll()
+        self.status("Recalculated the roll's reading" if self.cb_roll.isChecked() else
+                    "Recalculated levels and white balance for the current crop")
         self.schedule_refresh()
 
     def reset_wb(self):
@@ -3026,6 +3753,7 @@ class MainWindow(QMainWindow):
         self._push_undo([f])
         f.params = Params(mode=f.params.mode)
         init_frame(f, self.cb_autocrop.isChecked())
+        self._reroll()
         self.schedule_refresh()
 
     def toggle_skip(self):
@@ -3043,6 +3771,7 @@ class MainWindow(QMainWindow):
         if f and not self.crop_mode:
             self._push_undo([f])
             init_frame(f, on)
+            self._reroll()
             self.schedule_refresh()
 
     # ---------- straighten / look / exposure / dust ----------
@@ -3075,8 +3804,11 @@ class MainWindow(QMainWindow):
         if self.cb_autocrop.isChecked() and not self.crop_mode:
             init_frame(f, True)
         else:
-            img = work_image(f, heal_spots=False)
-            f.levels = analyze(img, f.params.mode) if not f.locked else f.levels
+            if not f.locked:
+                img = work_image(f, heal_spots=False)
+                f.levels = replace(analyze(img, f.params.mode, frame_base(f)), gain=f.levels.gain)
+        if f.locked == ROLL or self.cb_roll.isChecked():
+            self._roll_timer.start()          # the picture area changed: refresh the roll
         self.schedule_refresh()
 
     def _look_changed(self):
@@ -3099,6 +3831,7 @@ class MainWindow(QMainWindow):
                 self._dirty.add(f)
                 self._update_thumb(f)
         self._save_timer.start()
+        self._reroll()
         self.schedule_refresh()
 
     def _dust_changed(self):
@@ -3180,6 +3913,356 @@ class MainWindow(QMainWindow):
                     else "Clipping hidden", 4000)
         self.schedule_refresh()
 
+    # ---------- roll analysis ----------
+    def _roll_toggled(self, on):
+        self.settings.setValue("rollanalysis", on)
+        frames = [f for f in self.frames if f.ready]
+        if not frames:
+            return
+        self._push_undo(frames)
+        if on:
+            for f in frames:
+                if f.locked and f.locked != ROLL:
+                    f.locked = None          # roll analysis replaces "lock to frame"
+            self._apply_roll()
+            self.status("Roll analysis on: each roll shares one film base and colour reading "
+                        "(C/M/Y and Density still adjust each frame)", 8000)
+        else:
+            for f in frames:
+                if f.locked == ROLL:
+                    relevel(f)
+                    self._update_thumb(f)
+            self.status("Roll analysis off: every frame reads its own colour and exposure", 6000)
+            self.schedule_refresh()
+
+    def _reroll(self):
+        """Something changed a frame's picture area or reading: refresh the roll."""
+        if self.cb_roll.isChecked():
+            self._apply_roll()
+
+    def _apply_roll(self):
+        if not self.cb_roll.isChecked():
+            return
+        groups = {}
+        for f in self.frames:
+            if f.ready and f.locked in (None, ROLL):
+                groups.setdefault(roll_key(f), []).append(f)
+        cur = self.current()
+        for (mode, _), fs in groups.items():
+            pool = [f for f in fs if not f.skip] or fs
+            src = cur if (cur in fs and cur.params.base is not None) else \
+                next((f for f in fs if f.params.base is not None), None)
+            base = src.params.base if src and mode != "slide" else None
+            if mode != "slide":
+                for f in fs:
+                    f.params.base = base
+                    if f is not src:
+                        f.params.base_at = None
+            lv, cmy = analyze_roll(pool, base)
+            apply_roll(fs, lv, cmy, roll_n(pool))
+            for f in fs:
+                self._dirty.add(f)
+                self._update_thumb(f)
+        self._save_timer.start()
+        self.schedule_refresh()
+
+    # ---------- film base picker ----------
+    def toggle_base_pick(self, on=None):
+        if on is None or not isinstance(on, bool):
+            on = not self.base_mode
+        f = self._ready_frame()
+        if on and (not f or f.params.mode == "slide"):
+            self.status("The film-base picker is for negatives (a slide's rebate is black)")
+            on = False
+        if on:
+            if self.crop_mode:
+                self.cancel_crop()
+            if self.view.heal_mode:
+                self.toggle_heal(False)
+            self.view.reset_zoom()
+        self.base_mode = on
+        self.view.pick_mode = on
+        self.view.setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor)
+        self.base_btn.setChecked(on)
+        if on:
+            self.status("Click the clear film base — the strip between frames or along the edge, "
+                        "not the holder. Esc cancels.", 0)
+        else:
+            self.status("", 1)
+        self.schedule_refresh()
+
+    def _base_targets(self, f):
+        if self.cb_roll.isChecked():
+            return [g for g in self.frames if g.ready and roll_key(g) == roll_key(f)
+                    and g.locked in (None, ROLL)]
+        return [f]
+
+    def _base_picked(self, x, y):
+        f = self._ready_frame()
+        if not f:
+            return
+        p = f.params
+        u, v, _ = work_to_raw(x, y, 0, f.preview.shape[:2], p)
+        if not (0 <= u <= 1 and 0 <= v <= 1):
+            return
+        base = sample_base(f, u, v)
+        why = "Click on the film" if base is None else check_base_pick(f, u, v, base)
+        if why:
+            self.status(why, 8000)
+            return
+        targets = self._base_targets(f)
+        self._push_undo(targets)
+        for t in targets:
+            t.params.base = list(base)
+            t.params.base_at = [u, v] if t is f else None
+        self.toggle_base_pick(False)
+        if self.cb_roll.isChecked():
+            self._apply_roll()
+        else:
+            relevel(f)
+        n = len(targets)
+        self.status(f"Film base set from {f.name}" + (f" for {n} frames of the roll" if n > 1 else "")
+                    + "  (Shift+O goes back to automatic)", 8000)
+        self._update_thumb(f)
+        self.schedule_refresh()
+
+    def clear_base(self):
+        f = self._ready_frame()
+        if not f or f.params.base is None:
+            self.status("No film base picked — the black point is automatic")
+            return
+        targets = [t for t in self._base_targets(f) if t.params.base is not None] or [f]
+        self._push_undo(targets)
+        for t in targets:
+            t.params.base = t.params.base_at = None
+        if self.cb_roll.isChecked():
+            self._apply_roll()
+        else:
+            relevel(f)
+        self._update_thumb(f)
+        self.status("Film base back to automatic", 5000)
+        self.schedule_refresh()
+
+    # ---------- before / after ----------
+    def toggle_split(self, on=None):
+        if on is None or not isinstance(on, bool):
+            on = self.view.split is None
+        if on and (self.crop_mode or self.base_mode):
+            on = False
+        self.view.split = 0.5 if on else None
+        self.compare_btn.setChecked(on)
+        self.status("Before / after: left = without your edits, right = with them. Drag the divider "
+                    "· V to close" if on else "", 6000 if on else 1)
+        self._refresh_now()
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and e.key() == Qt.Key.Key_Backslash \
+                and not e.isAutoRepeat() and self.isActiveWindow() \
+                and QApplication.activeModalWidget() is None:
+            show = t == QEvent.Type.KeyPress and not (self.crop_mode or self.base_mode)
+            if show != self.view.show_before:
+                self.view.show_before = show
+                self._refresh_now()
+            return True
+        return super().eventFilter(obj, e)
+
+    # ---------- contact sheet ----------
+    def contact_sheet(self):
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()})
+        frames = [self.frames[r] for r in rows] if len(rows) > 1 else \
+            [f for f in self.frames if not f.skip]
+        frames = [f for f in frames if f.ready]
+        if not frames:
+            self.status("Nothing ready for a contact sheet")
+            return
+        folder = os.path.dirname(frames[0].path)
+        dlg = ContactSheetDialog(self, len(frames), self.settings.value("cs_dir", folder) or folder,
+                                 os.path.basename(folder) or "Contact sheet", self.settings,
+                                 sheet_cell_ratio(frames))
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.settings.setValue("cs_dir", dlg.dir.text().strip())
+        opts = dlg.options()
+        opts["accent"] = accent()
+        prog = QProgressDialog("Making contact sheet…", "Cancel", 0, len(frames), self)
+        prog.setWindowTitle("Contact Sheet")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(300)
+
+        def tick(i):
+            prog.setValue(i)
+            QApplication.processEvents()
+            return not prog.wasCanceled()
+        try:
+            files = make_contact_sheet(frames, dlg.path_base(), opts, tick)
+        except Exception as e:  # noqa: BLE001
+            prog.close()
+            QMessageBox.warning(self, "Contact Sheet", f"Couldn't make the contact sheet:\n{e}")
+            return
+        prog.close()
+        if not files:
+            self.status("Contact sheet cancelled")
+            return
+        self.status(f"Saved {os.path.basename(files[0])}" +
+                    (f" and {len(files) - 1} more page(s)" if len(files) > 1 else ""), 10000)
+        if dlg.open_after.isChecked():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(files[0]))
+
+    # ---------- updates ----------
+    def _restore_update_banner(self):
+        try:
+            info = json.loads(self.settings.value("upd/latest", "") or "null")
+        except ValueError:
+            info = None
+        if info and version_tuple(info.get("version")) > version_tuple(APP_VERSION):
+            self.update_info = info
+            self._show_update_banner()
+
+    def _maybe_check_updates(self):
+        if not self.settings.value("upd/auto", True, type=bool):
+            return
+        last = float(self.settings.value("upd/last", 0) or 0)
+        if time.time() - last >= 20 * 3600:
+            self.check_updates(manual=False)
+
+    def check_updates(self, manual=False):
+        if self._updater is not None and self._updater.isRunning():
+            return
+        self._update_manual = manual
+        self._updater = UpdateChecker()
+        self._updater.result.connect(self._update_result)
+        self._updater.start()
+        if manual:
+            self.status("Checking for updates…")
+
+    def _update_result(self, info, err):
+        manual = getattr(self, "_update_manual", False)
+        if err or not info:
+            if manual:
+                QMessageBox.information(self, "Check for Updates",
+                                        f"Couldn't reach GitHub to check for updates.\n\n{err}")
+            return
+        self.settings.setValue("upd/last", time.time())
+        if version_tuple(info["version"]) > version_tuple(APP_VERSION):
+            self.update_info = info
+            self.settings.setValue("upd/latest", json.dumps(info))
+            self._show_update_banner(force=manual)
+            if manual:
+                self.show_update()
+        else:
+            self.settings.setValue("upd/latest", "")
+            self.update_btn.setVisible(False)
+            if manual:
+                QMessageBox.information(self, "Check for Updates",
+                                        f"You're up to date — {APP_NAME} {APP_VERSION} is the latest version.")
+
+    def _show_update_banner(self, force=False):
+        info = self.update_info
+        if not info:
+            return
+        if not force and self.settings.value("upd/skip", "") == info["version"]:
+            return
+        self.update_btn.setText(f"UPDATE {info['version']} AVAILABLE")
+        self.update_btn.setVisible(True)
+
+    def show_update(self):
+        info = self.update_info
+        if not info:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Update Available")
+        dlg.resize(620, 560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(12)
+        head = QLabel(f"{APP_NAME} {info['version']} is available")
+        head.setObjectName("dlghead")
+        lay.addWidget(head)
+        bar = QFrame()
+        bar.setObjectName("redrule")
+        lay.addWidget(bar)
+        lay.addWidget(QLabel(f"You have version {APP_VERSION}. Download the installer for your "
+                             "computer from the release page and run it — your edits and settings "
+                             "carry over."))
+        view = QTextBrowser()
+        view.setObjectName("changelog")
+        view.setOpenExternalLinks(True)
+        view.setMarkdown(info.get("notes") or "")
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        skip = button("Skip This Version", lambda: dlg.done(2))
+        row.addWidget(skip)
+        row.addStretch(1)
+        row.addWidget(button("Later", dlg.reject))
+        dl = button("Download", dlg.accept, "primary")
+        dl.setDefault(True)
+        dl.setFixedWidth(120)
+        row.addWidget(dl)
+        lay.addLayout(row)
+        r = dlg.exec()
+        if r == QDialog.DialogCode.Accepted:
+            QDesktopServices.openUrl(QUrl(info.get("url") or RELEASES_URL))
+        elif r == 2:
+            self.settings.setValue("upd/skip", info["version"])
+            self.update_btn.setVisible(False)
+
+    # ---------- uninstall ----------
+    def uninstall(self):
+        import subprocess
+        kind = install_kind()
+        if kind == "windows":
+            here = os.path.dirname(sys.executable)
+            unins = sorted(n for n in os.listdir(here) if n.lower().startswith("unins")
+                           and n.lower().endswith(".exe"))
+            if unins:
+                if QMessageBox.question(
+                        self, "Uninstall", f"Close {APP_NAME} and open its uninstaller?\n\n"
+                        "It will ask whether to also remove your settings and preview cache. "
+                        "Your photos and the .negconv.json edit files next to them are never "
+                        "touched.") != QMessageBox.StandardButton.Yes:
+                    return
+                self.save_edits()
+                subprocess.Popen([os.path.join(here, unins[-1])], close_fds=True)
+                self.close()
+                return
+        if kind == "mac":
+            app = "/Applications/Utilities/Uninstall Negative Converter.app"
+            if os.path.isdir(app):
+                if QMessageBox.question(
+                        self, "Uninstall", f"Close {APP_NAME} and open the uninstaller?\n\n"
+                        "It removes the app (asking for your password) and can also remove your "
+                        "settings and preview cache. Your photos and the .negconv.json edit files "
+                        "next to them are never touched.") != QMessageBox.StandardButton.Yes:
+                    return
+                self.save_edits()
+                subprocess.Popen(["open", app])
+                self.close()
+                return
+        how = {
+            "deb": "Remove it like any other package:\n\n    sudo apt remove negative-converter",
+            "rpm": "Remove it like any other package:\n\n    sudo dnf remove negative-converter",
+            "appimage": "Delete the AppImage file:\n\n    " + os.environ.get("APPIMAGE", ""),
+            "mac": "Drag Negative Converter from Applications to the Trash.",
+            "windows": "Use Settings → Apps → Installed apps → Negative Converter → Uninstall.",
+            "source": "You're running from source: delete the project folder.",
+        }.get(kind, "Delete the app's folder.")
+        box = QMessageBox(self)
+        box.setWindowTitle("Uninstall")
+        box.setText(f"To uninstall {APP_NAME}:\n\n{how}\n\nYou can also remove your settings, "
+                    "saved-edit backups and preview cache now. Your photos and the .negconv.json "
+                    "edit files next to them are never touched.")
+        wipe = box.addButton("Remove Settings and Cache", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is wipe:
+            if QMessageBox.question(self, "Remove Settings and Cache",
+                                    "Remove all settings, saved-edit backups and the preview cache, "
+                                    f"then quit {APP_NAME}?") == QMessageBox.StandardButton.Yes:
+                self.save_edits()
+                self._wipe_on_quit = True
+                self.close()
+
     # ---------- saving edits ----------
     def save_edits(self):
         failed = 0
@@ -3191,8 +4274,26 @@ class MainWindow(QMainWindow):
             self.status(f"Couldn't save edits for {failed} image(s)", 8000)
 
     def closeEvent(self, e):
+        if self.exporter is not None and self.exporter.isRunning():
+            if QMessageBox.question(self, "Quit", "An export is still running. Stop it and quit?") \
+                    != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+            self.exporter.cancel()
         self.save_edits()
+        self.shutdown_threads()
+        if getattr(self, "_wipe_on_quit", False):
+            remove_user_data(self.settings)
         super().closeEvent(e)
+
+    def shutdown_threads(self):
+        for ld in list(self.loaders):
+            ld.cancel()
+        threads = list(self.loaders) + [self.exporter, self._full_loader, self._updater] + \
+            list(self._tile_workers)
+        for t in threads:
+            if t is not None and t.isRunning():
+                t.wait(15000)
 
     # ---------- lens falloff ----------
     def _lens_for(self, f):
@@ -3237,11 +4338,12 @@ class MainWindow(QMainWindow):
             elif f.touched:                   # keep the user's adjustments, refresh levels
                 p = f.params
                 img = work_image(f, heal_spots=False)
-                f.levels = analyze(img, p.mode)
+                f.levels = analyze(img, p.mode, frame_base(f))
                 f.levels.gain = auto_gain(img, f.levels, p)
             else:
                 recalc(f)
             self._update_thumb(f)
+        self._reroll()
         self.schedule_refresh()
 
     def _lens_toggled(self, on):
@@ -3265,6 +4367,8 @@ class MainWindow(QMainWindow):
         self.mode_hint.setText(self.MODE_HINTS[mode])
 
     def _tab_changed(self, idx):
+        if self.base_mode:
+            self.toggle_base_pick(False)
         mode = MODES[idx][0]
         self.default_mode = mode
         self.settings.setValue("mode", mode)
@@ -3277,6 +4381,7 @@ class MainWindow(QMainWindow):
                 f.params.mode = mode
                 recalc(f)
                 self._update_thumb(f)
+            self._reroll()
         n = len(frames)
         name = MODE_NAMES[mode]
         msg = f"Set {n} image{'s' if n != 1 else ''} to {name}. " if n else ""
@@ -3369,6 +4474,9 @@ class MainWindow(QMainWindow):
             if (o["film"] or o["lock"]) and p.mode != sp.mode:
                 p.mode = sp.mode
                 changed = True
+            if o["colour"] and not o["lock"] and p.base != sp.base:
+                p.base, p.base_at = (list(sp.base) if sp.base else None), None
+                changed = True
             if o["lock"]:
                 t.levels, t.auto_cmy, t.locked = clip["levels"], clip["auto_cmy"], clip["name"]
                 p.c, p.m, p.y = sp.c, sp.m, sp.y
@@ -3385,6 +4493,8 @@ class MainWindow(QMainWindow):
             if o.get("dust"):
                 p.dust = sp.dust
             self._update_thumb(t)
+        if not o["lock"]:
+            self._reroll()
         n = len(targets)
         self.status(f"Pasted settings from {clip['name']} to {n} image{'s' if n != 1 else ''}"
                     " — Ctrl/Cmd+Z undoes", 8000)
@@ -3481,6 +4591,9 @@ class MainWindow(QMainWindow):
         if arr is None:
             self.status("Couldn't load the full-resolution scan for zoom", 6000)
             return
+        if f is not self.current():
+            self._request_tile()          # you moved on while it loaded: load this frame instead
+            return
         if f is self.current():
             self._full = (f, arr, scale)
             self.status(f"Zoom: {self.view.zoom:g}× — click to fit, double/triple-click for 10× / 16×", 4000)
@@ -3508,7 +4621,8 @@ class MainWindow(QMainWindow):
             self._push_undo([f])
             f.params.crop = self.view.crop
             self._end_crop()
-            recalc(f)
+            relevel(f)
+            self._reroll()
         self.schedule_refresh()
 
     def cancel_crop(self):
@@ -3752,8 +4866,38 @@ def smoke_test(app):
             time.sleep(0.02)
         ex.wait()
         assert res.get("d") and not res.get("e"), f"export failed: {res}"
+        # 1.3.5 features: roll analysis, film base, contact sheet, update check
+        g = Frame(src)
+        g.preview = g.raw_preview = f.preview * np.float32(0.8)
+        init_frame(g, True)
+        lv, cmy = analyze_roll([f, g])
+        apply_roll([f, g], lv, cmy)
+        assert np.allclose(f.levels.hi, g.levels.hi) and f.locked == ROLL
+        b = sample_base(f, 0.5, 0.5)
+        assert b is not None and len(b) == 3
+        sheets = make_contact_sheet([f, g], os.path.join(tmp, "sheet"), dict(
+            title="Smoke", subtitle="", cols=4, page="letter", landscape=False, background="black",
+            labels=True, names=True, fmt="pdf", accent=RPI_RED))
+        sheets += make_contact_sheet([f, g], os.path.join(tmp, "sheet"), dict(
+            title="Smoke", subtitle="", cols=4, page="a4", landscape=True, background="white",
+            labels=True, names=False, fmt="jpg", accent=RPI_RED))
+        assert all(os.path.getsize(x) > 10_000 for x in sheets), sheets
+        import certifi
+        assert os.path.exists(certifi.where()), "certifi CA bundle missing"
+        upd = UpdateChecker()
+        got = {}
+        upd.result.connect(lambda info, err: got.update(info=info, err=err))
+        upd.start()
+        t0 = time.time()
+        while not got and time.time() - t0 < 15:
+            app.processEvents()
+            time.sleep(0.05)
+        upd.wait(5000)
+        net = (f"latest release {got['info']['version']}" if got.get("info")
+               else f"update check unavailable ({got.get('err', 'timeout')})")
         print(f"smoke test ok: {APP_NAME} {APP_VERSION}, Qt {qVersion()}, "
-              f"numpy {np.__version__}, exported {os.path.basename(res['d'][0])}")
+              f"numpy {np.__version__}, exported {os.path.basename(res['d'][0])}, "
+              f"roll + base ok, contact sheets {len(sheets)}, {net}")
         w.close()
         return 0
     except Exception as e:  # noqa: BLE001
@@ -3791,6 +4935,9 @@ def main():
         sys.exit(0)
     w = MainWindow()
     w.show()
+    # however the app quits (Cmd+Q, logout...), save edits and stop background work first
+    app.aboutToQuit.connect(w.save_edits)
+    app.aboutToQuit.connect(w.shutdown_threads)
     files = [a for a in sys.argv[1:] if os.path.exists(a)]
     if files:
         w.add_files(files)
