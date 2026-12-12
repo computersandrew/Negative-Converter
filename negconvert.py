@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QTextBrowser, QMenu,
@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -74,7 +74,9 @@ BG = "#161616"               # one solid background everywhere
 LINE = "#3A3A3A"
 TEXT = "#EDEDED"
 MUTED = "#8C8C8C"
-FONT_STACK = ["Helvetica Neue", "Helvetica", "Arial"]
+# Helvetica first; on Linux the metric-compatible Helvetica clones, then Arial's
+FONT_STACK = ["Helvetica Neue", "Helvetica", "Nimbus Sans", "Nimbus Sans L", "TeX Gyre Heros",
+              "Liberation Sans", "Arial"]
 
 RAW_EXTS = {".rw2", ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw",
             ".srf", ".sr2", ".raf", ".orf", ".pef", ".srw", ".rwl", ".3fr",
@@ -3573,7 +3575,7 @@ class MainWindow(QMainWindow):
 
 def build_style(acc=RPI_RED, dark="#B00017"):
     return f"""
-* {{ font-family: "Helvetica Neue", "Helvetica", "Arial"; font-size: 13px; color: {TEXT}; }}
+* {{ font-family: "Helvetica Neue", "Helvetica", "Nimbus Sans", "Nimbus Sans L", "TeX Gyre Heros", "Liberation Sans", "Arial"; font-size: 13px; color: {TEXT}; }}
 QMainWindow, QWidget#root, QDialog, QMessageBox, QProgressDialog {{ background: {BG}; }}
 QFrame#brandbar {{ background: {acc}; min-height: 46px; max-height: 46px; }}
 QLabel#brand {{ color: #FFFFFF; font-size: 16px; font-weight: bold; letter-spacing: 2px; }}
@@ -3676,8 +3678,97 @@ def _arrow_image() -> str:
     return path.replace("\\", "/")
 
 
+def accept_license_once(settings):
+    """Linux packages (AppImage / .deb) have no install wizard, so the
+    license agreement is shown on first launch instead. Returns False if the
+    user declines."""
+    if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False):
+        return True
+    if settings.value("license_accepted", "") == APP_VERSION.split(".")[0]:
+        return True
+    here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(here, "LICENSE.txt"), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return True
+    dlg = QDialog()
+    dlg.setWindowTitle(f"{APP_NAME} — License Agreement")
+    dlg.resize(620, 560)
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(22, 20, 22, 20)
+    lay.setSpacing(12)
+    head = QLabel("License Agreement")
+    head.setObjectName("dlghead")
+    lay.addWidget(head)
+    bar = QFrame()
+    bar.setObjectName("redrule")
+    lay.addWidget(bar)
+    lay.addWidget(QLabel("Please read the following license agreement. You must accept it to use "
+                         f"{APP_NAME}."))
+    view = QTextBrowser()
+    view.setObjectName("changelog")
+    view.setPlainText(text)
+    lay.addWidget(view, 1)
+    row = QHBoxLayout()
+    row.addStretch(1)
+    row.addWidget(button("Decline", dlg.reject))
+    row.addWidget(button("I Accept", dlg.accept, "primary"))
+    lay.addLayout(row)
+    if dlg.exec() != QDialog.DialogCode.Accepted:
+        return False
+    settings.setValue("license_accepted", APP_VERSION.split(".")[0])
+    return True
+
+
+def smoke_test(app):
+    """Open the main window, convert a synthetic negative, export it, quit.
+    Exit code 0 means the packaged app (Qt, NumPy, rawpy, Pillow, tifffile)
+    works."""
+    import tempfile
+    try:
+        w = MainWindow()
+        w.show()
+        app.processEvents()
+        assert rawpy is not None and tifffile is not None, "rawpy/tifffile missing"
+        neg = np.zeros((300, 400, 3), np.float32)
+        neg[:] = (0.75, 0.45, 0.25)                      # orange mask
+        neg[60:240, 80:320] *= np.linspace(0.15, 0.9, 240, dtype=np.float32)[None, :, None]
+        tmp = tempfile.mkdtemp()
+        src = os.path.join(tmp, "smoke.tif")
+        tifffile.imwrite(src, (neg * 65535).astype(np.uint16))
+        f = Frame(src)
+        f.preview = f.raw_preview = load_preview(src)
+        init_frame(f, True)
+        out = render_u8(work_image(f), f.levels, f.params)
+        assert out.shape[2] == 3 and 20 < out.mean() < 235, f"bad render {out.mean()}"
+        ex = Exporter([(src, f.params, f.levels)], tmp, "jpg", 90, 0)
+        res = {}
+        ex.finished_all.connect(lambda d, e: res.update(d=d, e=e))
+        ex.start()
+        t0 = time.time()
+        while not res and time.time() - t0 < 60:
+            app.processEvents()
+            time.sleep(0.02)
+        ex.wait()
+        assert res.get("d") and not res.get("e"), f"export failed: {res}"
+        print(f"smoke test ok: {APP_NAME} {APP_VERSION}, Qt {qVersion()}, "
+              f"numpy {np.__version__}, exported {os.path.basename(res['d'][0])}")
+        w.close()
+        return 0
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"smoke test FAILED: {e}")
+        return 1
+
+
 def main():
+    if (sys.platform.startswith("linux") and "QT_QPA_PLATFORM" not in os.environ
+            and os.environ.get("XDG_SESSION_TYPE") == "wayland"):
+        os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"   # fall back to X11 if Wayland fails
     app = QApplication(sys.argv)
+    app.setDesktopFileName("negative-converter")         # matches the .desktop file (Linux icon)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORG_NAME)
     app.setApplicationVersion(APP_VERSION)
@@ -3694,6 +3785,10 @@ def main():
     icon_path = os.path.join(here, "icon.png")
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
+    if "--smoke-test" in sys.argv:          # used by the build to check the packaged app starts
+        sys.exit(smoke_test(app))
+    if not accept_license_once(QSettings(ORG_NAME, APP_NAME)):
+        sys.exit(0)
     w = MainWindow()
     w.show()
     files = [a for a in sys.argv[1:] if os.path.exists(a)]

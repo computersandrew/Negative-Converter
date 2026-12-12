@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Negative Converter
+GenericName=Film Negative Converter
+Comment=Convert camera scans of film negatives and slides into positives
+Exec=negative-converter %F
+Icon=negative-converter
+Terminal=false
+Categories=Graphics;Photography;
+Keywords=film;negative;scan;raw;darkroom;
+MimeType=image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;image/x-fuji-raf;image/x-olympus-orf;image/x-panasonic-rw2;image/tiff;image/jpeg;image/png;
+StartupWMClass=negative-converter

@@ -3,9 +3,9 @@
 Design & development by **Andrew Dieu**, ECSE '29, for the RPI Photo Club, with a little
 help from **Claude** by Anthropic. MIT licensed (see `installer/LICENSE.txt`). What changed in each version: [`CHANGELOG.md`](CHANGELOG.md), also under About → What's New in the app.
 
-**Download:** [latest release](https://github.com/computersandrew/Negative-Converter/releases/latest), with the Windows Setup.exe and the Mac .pkg. No GitHub account needed.
+**Download:** [latest release](https://github.com/computersandrew/Negative-Converter/releases/latest), with the Windows Setup.exe, the Mac .pkg, and a Linux AppImage, .deb and .rpm. No GitHub account needed.
 
-A small film-negative converter for macOS and Windows, modelled on Filmomat
+A small film-negative converter for macOS, Windows and Linux, modelled on Filmomat
 SmartConvert's workflow: drop in camera scans (RAW or TIFF), get balanced
 positives out, adjust them like a Frontier, and export.
 
@@ -91,16 +91,17 @@ Python 3.10+.
 
 ## Installers
 
-Both installers open with a welcome page that has the credits, then a
-**license agreement you must accept**, then install.
+The Windows and Mac installers open with a welcome page that has the credits,
+then a **license agreement you must accept**, then install. The Linux packages
+have no wizard, so the app shows the same agreement on first launch.
 
-| | Windows | macOS |
-|---|---|---|
-| File | `NegativeConverter-1.0.0-Windows-Setup.exe` | `NegativeConverter-1.0.0-macOS-arm64.pkg` |
-| Steps | Welcome → License (accept) → Location → Shortcuts → Install → Finish (launch) | Introduction → License (Agree / Disagree) → Install → Summary |
-| Installs to | Program Files, or just for you (no admin needed) | /Applications |
-| Extras | Start-menu entries for the app, license and uninstaller; optional desktop icon; listed in Apps & Features for uninstalling | |
-| Built with | Inno Setup 6.3+ (`installer/windows/NegativeConverter.iss`) | Apple `pkgbuild` / `productbuild` (`installer/mac/`) |
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| File | `NegativeConverter-<version>-Windows-Setup.exe` | `NegativeConverter-<version>-macOS-arm64.pkg` | `NegativeConverter-<version>-Linux-x86_64.AppImage`, `negative-converter_<version>_amd64.deb` or `negative-converter-<version>-1.x86_64.rpm` |
+| Steps | Welcome → License (accept) → Location → Shortcuts → Install → Finish (launch) | Introduction → License (Agree / Disagree) → Install → Summary | AppImage: make executable, run. .deb: `sudo apt install ./…deb`. .rpm: `sudo dnf install ./…rpm`. License (Accept / Decline) on first launch |
+| Installs to | Program Files, or just for you (no admin needed) | /Applications | AppImage: wherever you keep it. .deb / .rpm: /opt/negative-converter |
+| Extras | Start-menu entries for the app, license and uninstaller; optional desktop icon; listed in Apps & Features for uninstalling | | .deb / .rpm add an app-menu entry and icon; remove with `sudo apt remove negative-converter` or `sudo dnf remove negative-converter` |
+| Built with | Inno Setup 6.3+ (`installer/windows/NegativeConverter.iss`) | Apple `pkgbuild` / `productbuild` (`installer/mac/`) | appimagetool, `dpkg-deb` and `rpmbuild` (`installer/linux/`) |
 
 ### Building them
 
@@ -111,6 +112,8 @@ PyInstaller and the installer tools only build for the OS they run on.
   named after `APP_VERSION` (an existing release of that version is refreshed).
   They are also under the run's **Artifacts** on the Actions tab.
 - **On a Mac:** `./build_mac.sh` builds the app and then the `.pkg`, both into `dist/`.
+- **On Linux:** `./build_linux.sh` builds the app, then an AppImage, a `.deb` and
+  (if `rpmbuild` is installed) an `.rpm`, into `dist/` (needs `python3-venv`, `curl` and `dpkg-deb`).
 - **On Windows:** install Inno Setup once (`winget install JRSoftware.InnoSetup`),
   then double-click `build_windows.bat`. That builds the app and the `Setup.exe` into `dist\`.
 
@@ -124,6 +127,11 @@ signing certificate. So the first time:
 - **Mac:** right-click the `.pkg` → Open → Open. Or, after a block: System Settings →
   Privacy & Security → Open Anyway.
 - **Windows:** SmartScreen → More info → Run anyway.
+- **Linux:** an AppImage needs to be marked executable first (`chmod +x`, or
+  Properties → Allow executing as program). The `.deb` installs with
+  `sudo apt install ./negative-converter_*_amd64.deb` and the `.rpm` with
+  `sudo dnf install ./negative-converter-*.x86_64.rpm`. None of them has an install
+  wizard, so the license agreement is shown on first launch.
 
 The GitHub-built Mac installer is for Apple Silicon. For Intel Macs, run
 `build_mac.sh` on an Intel Mac.

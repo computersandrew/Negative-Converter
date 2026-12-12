@@ -3,6 +3,16 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.3.0 — 2026-12-12
+
+### Added
+- **Linux version**, in two forms:
+  - an **AppImage** that runs on most 64-bit distros with nothing to install (make it executable, then double-click);
+  - a **.deb** for Ubuntu, Debian, Mint and Pop!_OS, and an **.rpm** for Fedora, RHEL and openSUSE. Both add Negative Converter to the app menu and can be removed like any other package.
+- On Linux the **license agreement appears on first launch**, since these packages have no install wizard.
+- On Linux the interface uses Nimbus Sans or Liberation Sans, metric twins of Helvetica, when Helvetica isn't installed.
+- Every build now runs a **self-test** of the packaged app on all three systems (opens the window, converts and exports a test negative) before an installer is published. The Linux packages are also tested on a real Fedora system.
+
 ## 1.2.1 — 2026-12-12
 
 ### Faster
