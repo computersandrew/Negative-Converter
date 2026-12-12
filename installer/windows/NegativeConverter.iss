@@ -92,7 +92,7 @@ begin
       RemoveDir(ExpandConstant('{userappdata}\RPI Photo Club'));
       RemoveDir(ExpandConstant('{localappdata}\RPI Photo Club'));
       RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\RPI Photo Club\{#AppName}');
-      RegDeleteKeyWithoutSubkeys(HKEY_CURRENT_USER, 'Software\RPI Photo Club');
+      RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, 'Software\RPI Photo Club');
     end;
   end;
 end;
