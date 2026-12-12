@@ -1,0 +1,3706 @@
+#!/usr/bin/env python3
+"""
+RPI Photo Club - Negative Converter
+A small cross-platform (macOS / Windows / Linux) film-negative converter
+in the spirit of Filmomat SmartConvert.
+
+Pipeline (per channel, in log / density space):
+    RAW (linear, camera WB)  ->  orient  ->  crop
+    -> per-channel levels from the frame's own density range
+       (removes the orange mask)
+    -> C/M/Y as per-channel midtone curves (Auto WB matches the layers)
+    -> density, contrast about a pivot -> print curve -> saturation
+
+Run:  python negconvert.py
+Deps: PySide6, numpy, rawpy, tifffile
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from datetime import datetime
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass, field, replace
+
+import numpy as np
+
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage,
+                           QKeySequence, QPainter, QPen, QPixmap, QShortcut)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QTextBrowser, QMenu,
+                               QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLineEdit, QSlider,
+                               QListView, QListWidget, QListWidgetItem, QRadioButton, QScrollArea, QTabBar,
+                               QMainWindow, QMessageBox, QProgressDialog,
+                               QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+                               QAbstractItemView)
+
+try:
+    import rawpy
+except ImportError:  # app still opens TIFF/JPEG/PNG without it
+    rawpy = None
+try:
+    import tifffile
+except ImportError:
+    tifffile = None
+
+# --------------------------------------------------------------------------
+# Look & feel
+# --------------------------------------------------------------------------
+APP_NAME = "Negative Converter"
+APP_VERSION = "1.2.1"
+ORG_NAME = "RPI Photo Club"
+RPI_RED = "#D6001C"          # RPI Primary Red
+THEMES = [  # name, accent, darker accent (hover/pressed)
+    ("Rensselaer Red", "#D6001C", "#B00017"),
+    ("Safelight", "#9E1B1B", "#7F1414"),
+    ("Cobalt", "#1F5FD6", "#1749AA"),
+    ("Teal", "#00897B", "#006E63"),
+    ("Forest", "#2E7D32", "#236127"),
+    ("Amber", "#C77700", "#A36100"),
+    ("Violet", "#6A3FC9", "#5531A6"),
+    ("Magenta", "#C2185B", "#9C124A"),
+    ("Graphite", "#5F5F5F", "#4A4A4A"),
+]
+ACCENT = RPI_RED              # current theme accent (painted widgets read this)
+
+
+def accent():
+    return ACCENT
+BG = "#161616"               # one solid background everywhere
+LINE = "#3A3A3A"
+TEXT = "#EDEDED"
+MUTED = "#8C8C8C"
+FONT_STACK = ["Helvetica Neue", "Helvetica", "Arial"]
+
+RAW_EXTS = {".rw2", ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw",
+            ".srf", ".sr2", ".raf", ".orf", ".pef", ".srw", ".rwl", ".3fr",
+            ".iiq", ".erf", ".kdc", ".dcr", ".mrw", ".x3f", ".mos"}
+IMG_EXTS = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
+ALL_EXTS = RAW_EXTS | IMG_EXTS
+
+PREVIEW_MAX = 1800           # longest side of the working preview
+THUMB_SRC_MAX = 360
+FULL = (0.0, 0.0, 1.0, 1.0)
+MODES = [("color", "COLOR NEGATIVE"), ("bw", "BLACK & WHITE"), ("slide", "SLIDE")]
+MODE_NAMES = {"color": "Color Negative", "bw": "Black & White", "slide": "Slide"}
+
+# --------------------------------------------------------------------------
+# Image model
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Params:
+    contrast: float = 1.00
+    density: float = 1.00
+    saturation: float = 1.00
+    c: float = 1.00
+    m: float = 1.00
+    y: float = 1.00
+    rot: int = 0              # quarter turns counter-clockwise
+    mirror: bool = False      # horizontal flip, applied before rotation
+    crop: tuple = FULL        # normalized (x, y, w, h) in displayed orientation
+    mode: str = "color"       # "color" negative, "bw" negative, or "slide" (positive)
+    tone: float = 0.00        # B&W toning: + warm (sepia), - cool (selenium)
+    look: str = "standard"    # print curve: "standard", "frontier" or "soft"
+    angle: float = 0.0        # straighten, degrees counter-clockwise
+    dust: str = "off"         # automatic dust removal: off / low / medium / high
+    spots: list = field(default_factory=list)   # hand-healed spots [u, v, r] (raw scan coords)
+
+
+@dataclass
+class Levels:
+    hi: np.ndarray            # log10 of the thinnest negative area (film base)
+    lo: np.ndarray            # log10 of the densest negative area
+    gain: float = 1.0         # auto exposure: stretch of the density range
+
+
+class Frame:
+    def __init__(self, path: str):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.preview: np.ndarray | None = None       # what we convert (lens-corrected)
+        self.raw_preview: np.ndarray | None = None   # as scanned: used for Auto Crop
+        self.env: np.ndarray | None = None           # brightness-vs-radius, for lens learning
+        self.touched = False                         # user has edited this frame
+        self.thumb_src: np.ndarray | None = None
+        self.params = Params()
+        self.levels: Levels | None = None
+        self.auto_cmy = (1.0, 1.0, 1.0)   # what Auto WB chose (C/M/Y trims sit on top)
+        self.locked: str | None = None    # name of the frame whose colour reading this uses
+        self.skip = False
+        self.error: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.preview is not None and self.levels is not None
+
+
+# --------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------
+
+def read_array(path: str, preview: bool):
+    """Return (array HxWx3, scale) with float value = array / scale.
+    RAW files are developed linear with the camera white balance."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in RAW_EXTS:
+        if rawpy is None:
+            raise RuntimeError("rawpy is not installed, so RAW files can't be read")
+        with rawpy.imread(path) as raw:
+            rgb = raw.postprocess(half_size=preview, gamma=(1, 1),
+                                  no_auto_bright=True, output_bps=16,
+                                  use_camera_wb=True)
+        return rgb, 65535.0
+    if ext in (".tif", ".tiff") and tifffile is not None:
+        arr = tifffile.imread(path)
+        if arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+            arr = np.moveaxis(arr, 0, -1)
+        if arr.ndim == 2:
+            arr = np.repeat(arr[..., None], 3, axis=2)
+        arr = arr[..., :3]
+        if arr.dtype == np.uint16:
+            return arr, 65535.0
+        if arr.dtype == np.uint8:
+            return arr, 255.0
+        return arr.astype(np.float32), 1.0
+    # JPEG / PNG (and TIFF if tifffile is missing) through Qt
+    q = QImage(path)
+    if q.isNull():
+        raise RuntimeError("unsupported or unreadable file")
+    q = q.convertToFormat(QImage.Format.Format_RGB888)
+    w, h, bpl = q.width(), q.height(), q.bytesPerLine()
+    buf = np.frombuffer(q.constBits(), np.uint8, count=bpl * h)
+    arr = buf.reshape(h, bpl)[:, : w * 3].reshape(h, w, 3).copy()
+    # Gamma-encoded files need no linearization: the log-space levels step
+    # below is invariant to a power-law encoding.
+    return arr, 255.0
+
+
+PREVIEW_CACHE_GB = 2.0
+
+
+def _preview_cache_path(path):
+    import hashlib
+    from PySide6.QtCore import QStandardPaths
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{PREVIEW_MAX}"
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
+    return os.path.join(base or os.path.expanduser("~"), "previews",
+                        hashlib.sha1(key.encode("utf-8")).hexdigest()[:24] + ".npy")
+
+
+def cached_preview(path):
+    """Decoded preview, from disk if this exact file was opened before.
+    Decoding a RAW takes seconds; reading the cache takes milliseconds.
+    Stored as 16-bit, and returned 16-bit-rounded on the first open too, so
+    auto crop and levels come out the same either way."""
+    cp = _preview_cache_path(path)
+    if cp and os.path.exists(cp):
+        try:
+            q = np.load(cp)
+            if q.dtype == np.uint16 and q.ndim == 3:
+                os.utime(cp, None)                   # mark recently used
+                return q.astype(np.float32) * np.float32(1 / 65535)
+        except (OSError, ValueError):
+            pass
+        try:
+            os.remove(cp)                            # unreadable / old format
+        except OSError:
+            pass
+    img = load_preview(path)
+    if not cp or float(img.max()) > 1.0:             # float TIFFs: don't round
+        return img
+    q = (np.clip(img, 0, 1) * 65535 + 0.5).astype(np.uint16)
+    try:
+        os.makedirs(os.path.dirname(cp), exist_ok=True)
+        tmp = cp + f".{threading.get_ident()}.tmp.npy"
+        np.save(tmp, q)
+        os.replace(tmp, cp)
+    except OSError:
+        pass
+    return q.astype(np.float32) * np.float32(1 / 65535)
+
+
+def prune_preview_cache():
+    """Keep the preview cache under PREVIEW_CACHE_GB (oldest go first)."""
+    cp = _preview_cache_path(__file__)
+    if not cp:
+        return
+    d = os.path.dirname(cp)
+    try:
+        files = [os.path.join(d, n) for n in os.listdir(d) if n.endswith(".npy")]
+    except OSError:
+        return
+    files.sort(key=lambda f: os.path.getmtime(f))
+    total = sum(os.path.getsize(f) for f in files)
+    while files and total > PREVIEW_CACHE_GB * 1e9:
+        f = files.pop(0)
+        total -= os.path.getsize(f)
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def downscale(img: np.ndarray, max_side: int) -> np.ndarray:
+    h, w = img.shape[:2]
+    f = int(math.ceil(max(h, w) / max_side))
+    if f <= 1:
+        return np.ascontiguousarray(img, dtype=np.float32)
+    h2, w2 = h // f * f, w // f * f
+    small = img[:h2, :w2].reshape(h2 // f, f, w2 // f, f, 3)
+    return small.mean(axis=(1, 3), dtype=np.float32)
+
+
+def load_preview(path: str) -> np.ndarray:
+    arr, scale = read_array(path, preview=True)
+    if arr.dtype != np.float32:
+        # downscale integer data in strips to keep memory low
+        arr = arr.astype(np.float32)
+    arr = downscale(arr, PREVIEW_MAX)
+    arr /= np.float32(scale)
+    return arr
+
+
+# --------------------------------------------------------------------------
+# Geometry
+# --------------------------------------------------------------------------
+
+def orient(img, rot, mirror):
+    if mirror:
+        img = img[:, ::-1]
+    if rot % 4:
+        img = np.rot90(img, rot % 4)
+    return img
+
+
+def rot_rect(r, k):
+    """Rotate a normalized rect with the image. k=+1 counter-clockwise."""
+    x, y, w, h = r
+    for _ in range(k % 4):
+        x, y, w, h = y, 1 - x - w, h, w
+    return (x, y, w, h)
+
+
+def mirror_rect(r):
+    x, y, w, h = r
+    return (1 - x - w, y, w, h)
+
+
+def crop_box(shape, crop):
+    h, w = shape[:2]
+    x, y, cw, ch = crop
+    x0 = int(round(x * w)); x1 = int(round((x + cw) * w))
+    y0 = int(round(y * h)); y1 = int(round((y + ch) * h))
+    x0 = max(0, min(x0, w - 8)); y0 = max(0, min(y0, h - 8))
+    x1 = max(x0 + 8, min(x1, w)); y1 = max(y0 + 8, min(y1, h))
+    return x0, y0, x1, y1
+
+
+def apply_crop(img, crop):
+    x0, y0, x1, y1 = crop_box(img.shape, crop)
+    return img[y0:y1, x0:x1]
+
+
+# --------------------------------------------------------------------------
+# Lens falloff (vignetting) of the scanning lens
+# --------------------------------------------------------------------------
+# A macro lens passes less light to the corners. On a negative that reads as
+# extra density, so after inversion the corners glow. The falloff is the same
+# on every frame of a session, so it is learned from the frames themselves:
+# on thin negatives the brightest areas are close to bare film everywhere,
+# and how they fade toward the corners is the lens. Model (log10 gain):
+#   v(r) = a r^2 + b r^4 + c r^6 per channel, r = 1 at the image corner.
+LENS_BINS = 12
+
+
+def radius_map(H, W, y0=0, y1=None, x0=0, x1=None):
+    """Distance from the centre of an H x W image, 1 = corner, for a window."""
+    y1 = H if y1 is None else y1
+    x1 = W if x1 is None else x1
+    cy, cx = (H - 1) / 2, (W - 1) / 2
+    yy = (np.arange(y0, y1, dtype=np.float32) - cy)[:, None]
+    xx = (np.arange(x0, x1, dtype=np.float32) - cx)[None, :]
+    return np.sqrt(yy * yy + xx * xx) / np.float32(math.hypot(cy, cx))
+
+
+GAIN_LUT_N = 8192
+GAIN_LUT_MAX = 1.25          # r^2 range covered (1 = frame corner)
+_gain_luts = {}
+
+
+def _gain_lut(coef):
+    key = np.asarray(coef, np.float32).tobytes()
+    lut = _gain_luts.get(key)
+    if lut is None:
+        r2 = np.linspace(0, GAIN_LUT_MAX, GAIN_LUT_N, dtype=np.float64)[:, None]
+        c = np.asarray(coef, np.float64)
+        v = c[:, 0] * r2 + c[:, 1] * r2 ** 2 + c[:, 2] * r2 ** 3
+        lut = np.power(10.0, -np.minimum(v, 0)).astype(np.float32)
+        if len(_gain_luts) > 16:
+            _gain_luts.clear()
+        _gain_luts[key] = lut
+    return lut
+
+
+def _gain_from_r2(r2, coef):
+    idx = r2 * np.float32((GAIN_LUT_N - 1) / GAIN_LUT_MAX)
+    idx += np.float32(0.5)
+    np.minimum(idx, np.float32(GAIN_LUT_N - 1), out=idx)
+    return _gain_lut(coef)[idx.astype(np.int32)]
+
+
+def falloff_gain(r, coef):
+    """Per-pixel, per-channel multiplier (>= 1) that undoes the falloff."""
+    return _gain_from_r2(r * r, coef)
+
+
+def falloff_gain_box(H, W, y0, y1, x0, x1, coef):
+    """falloff_gain for a window of an H x W frame, without square roots."""
+    cy, cx = (H - 1) / 2, (W - 1) / 2
+    k = np.float32(1.0 / (cy * cy + cx * cx))
+    yy = (np.arange(y0, y1, dtype=np.float32) - np.float32(cy)) ** 2 * k
+    xx = (np.arange(x0, x1, dtype=np.float32) - np.float32(cx)) ** 2 * k
+    return _gain_from_r2(yy[:, None] + xx[None, :], coef)
+
+
+def lens_correct(img, coef):
+    if coef is None:
+        return img
+    h, w = img.shape[:2]
+    return img * falloff_gain(radius_map(h, w), coef)
+
+
+def lens_envelope(img, crop):
+    """99th-percentile log brightness in rings from the image centre,
+    using only pixels inside the film area."""
+    h, w = img.shape[:2]
+    r = radius_map(h, w)
+    x0, y0, x1, y1 = crop_box(img.shape, crop)
+    inside = np.zeros((h, w), bool)
+    inside[y0:y1, x0:x1] = True
+    step = 2
+    lg = np.log10(np.clip(img[::step, ::step], 1e-6, None))
+    r, inside = r[::step, ::step], inside[::step, ::step]
+    env = np.full((LENS_BINS, 3), np.nan, np.float32)
+    for b in range(LENS_BINS):
+        sel = inside & (r >= b / LENS_BINS) & (r < (b + 1) / LENS_BINS)
+        if sel.sum() > 100:
+            env[b] = np.percentile(lg[sel], 99, axis=0)
+    return env
+
+
+def learn_falloff(envs):
+    """Fit the lens falloff from frames whose bright areas fade steadily
+    toward the corners (thin negatives). Returns (coef 3x3, frames used)."""
+    curves = []
+    for e in envs:
+        d = e - e[0]
+        lum = d.mean(axis=1)
+        ok = ~np.isnan(lum)
+        v = lum[ok]
+        if v.size >= 6 and np.all(np.diff(v) <= 0.012) and -0.5 < v[-1] < -0.03:
+            curves.append(d)
+    if not curves:
+        return None, 0
+    med = np.nanmedian(np.stack(curves), axis=0)
+    rc = (np.arange(LENS_BINS) + 0.5) / LENS_BINS
+    coef = np.zeros((3, 3), np.float32)
+    for c in range(3):
+        ok = ~np.isnan(med[:, c])
+        A = np.stack([rc[ok] ** 2, rc[ok] ** 4, rc[ok] ** 6], axis=1)
+        coef[c] = np.linalg.lstsq(A, med[ok, c], rcond=None)[0]
+    return coef, len(curves)
+
+
+def falloff_at_corner(coef):
+    return np.minimum(coef.sum(axis=1), 0)
+
+
+def _sample(img, inset=0.03, n=250_000):
+    h, w = img.shape[:2]
+    my, mx = int(h * inset), int(w * inset)
+    s = img[my:h - my if my else h, mx:w - mx if mx else w]
+    step = max(1, int(math.sqrt(s.shape[0] * s.shape[1] / n)))
+    return s[::step, ::step].reshape(-1, 3).astype(np.float32)
+
+
+def _edge_cut(m, s, n, spread):
+    """How many lines to trim from the start of profile m (line medians,
+    s = line spreads). Walks inward while lines look like border:
+      - holder:     darker than any picture line
+      - film base:  as thin as the thinnest picture line and brighter than
+                    the picture just past the edge zone
+      - frame gap / fogged edge: a flat strip whose level differs clearly
+                    from the picture
+      - the quick ramp between holder and film
+    and stops at the first line of real picture. Straight lines inside the
+    picture (door frames, horizons) are never mistaken for border."""
+    zone = max(4, int(n * 0.045))
+    inner = m[zone:n - zone]
+    if inner.size < 8:
+        return 0
+    lo = np.percentile(inner, 1) - 0.15
+    top = inner.max() + 0.02
+    uni = max(0.5 * spread, 0.10)
+    k = max(6, int(n * 0.015))
+    ref = np.median(m[zone:zone + 2 * k])
+    ramp_max = max(4, int(n * 0.02))
+
+    run_max = max(3, int(n * 0.015))       # film-base strips are narrow
+
+    def kind(i):
+        if m[i] < lo:
+            return "holder"
+        d = m[i] - ref
+        if d > 0.03 and (s[i] < max(0.75 * spread, 0.2) or m[i] > top):
+            return "base"                  # thin film base, brighter than the picture
+        if s[i] < uni and abs(d) > 0.06:
+            return "flat"                  # frame gap / fogged edge
+        return None
+
+    # Typical edge, outside in: holder (dark) -> steady climb -> narrow
+    # film-base bump brighter than the picture -> picture.
+    last, ramp, run, i = -1, 0, 0, 0
+    seen_holder, prev = False, None
+    while i < zone:
+        kd = kind(i)
+        if kd is None and prev == "base" and m[i] - ref > 0.01:
+            kd = "base"                    # falling edge of the film-base bump
+        if kd:
+            seen_holder = seen_holder or kd == "holder"
+            run = run + 1 if kd == "base" else 0
+            if run > run_max:              # too wide for film base: it's picture
+                last = i - run
+                break
+            last, ramp = i, 0
+        elif (last == i - 1 or i == 0) and ramp < ramp_max and (
+                abs(m[i + 1] - m[i]) > 0.06 or (seen_holder and m[i + 1] > m[i] + 0.003)):
+            last, ramp, run = i, ramp + 1, 0   # climbing out of the holder
+            kd = "ramp"
+        elif last >= 0 and any(kind(j) for j in range(i + 1, min(i + 3, zone))):
+            kd = "gap"                     # 1-2 line gap inside the border
+        else:
+            break
+        prev = kd
+        i += 1
+    return (last + 1 + max(2, int(n * 0.003))) if last >= 0 else 0
+
+
+def _step_touchup(m, s, n, spread):
+    """Final light pass: cut past a soft step in the outer 1.5%, but only
+    when the strip it would remove is flat (border), not picture detail."""
+    zone = max(3, int(n * 0.015))
+    g = max(2, n // 300)
+    lo = np.percentile(m[int(n * 0.05):int(n * 0.95)], 1) - 0.15
+    cut = 0
+    for i in range(min(zone, n - g)):
+        if m[i] < lo or abs(m[i + g] - m[i]) > 0.035:
+            cut = i + g + 1
+    if cut:
+        k = max(6, int(n * 0.015))
+        ref = np.median(m[cut + 2:cut + 2 + k])
+        flat = np.median(s[:cut]) < max(0.6 * spread, 0.15)
+        holder = m[:cut].min() < lo or m[:cut].mean() < ref - 0.04   # falloff into the holder
+        if not (flat or holder):
+            return 0                     # it's picture detail: leave it
+    return cut + (max(1, int(n * 0.002)) if cut else 0)
+
+
+def _profiles(L, r0, r1, c0, c1):
+    h, w = r1 - r0, c1 - c0
+    box = L[r0:r1, c0:c1]
+    rows = box[:, int(w * 0.1):int(w * 0.9)]
+    cols = box[int(h * 0.1):int(h * 0.9), :]
+    rm = np.median(rows, axis=1)
+    cm = np.median(cols, axis=0)
+    rs = np.percentile(rows, 90, axis=1) - np.percentile(rows, 10, axis=1)
+    cs = np.percentile(cols, 90, axis=0) - np.percentile(cols, 10, axis=0)
+    return h, w, rm, cm, rs, cs
+
+
+def _refine_edges(L, r0, r1, c0, c1):
+    """Tighten a coarse film box on full-resolution log luminance L."""
+    for _ in range(2):
+        h, w, rm, cm, rs, cs = _profiles(L, r0, r1, c0, c1)
+        sr = np.median(rs[int(h * 0.1):int(h * 0.9)])
+        sc = np.median(cs[int(w * 0.1):int(w * 0.9)])
+        t, b = _edge_cut(rm, rs, h, sr), _edge_cut(rm[::-1], rs[::-1], h, sr)
+        lf, rt = _edge_cut(cm, cs, w, sc), _edge_cut(cm[::-1], cs[::-1], w, sc)
+        if not (t or b or lf or rt):
+            break
+        r0, r1, c0, c1 = r0 + t, r1 - b, c0 + lf, c1 - rt
+    h, w, rm, cm, rs, cs = _profiles(L, r0, r1, c0, c1)
+    sr = np.median(rs[int(h * 0.1):int(h * 0.9)])
+    sc = np.median(cs[int(w * 0.1):int(w * 0.9)])
+    return (r0 + _step_touchup(rm, rs, h, sr), r1 - _step_touchup(rm[::-1], rs[::-1], h, sr),
+            c0 + _step_touchup(cm, cs, w, sc), c1 - _step_touchup(cm[::-1], cs[::-1], w, sc))
+
+
+def auto_crop(img, mode: str = "color") -> tuple:
+    """Find the picture area: trim backlight, holder, rebate and the strip
+    between frames. Scans with no border are left alone. For slides only
+    dark borders (the mount) count, so bright skies are never trimmed."""
+    L = np.log10(np.clip(img.mean(axis=2), 1e-6, None))
+    lg = L[::2, ::2]
+    H, W = lg.shape
+
+    def trim(frac, lo, hi):
+        a, b = lo, hi
+        while a < hi and frac[a - lo] > 0.6:
+            a += 1
+        while b > a and frac[b - 1 - lo] > 0.6:
+            b -= 1
+        return a, b
+
+    # Coarse: peel layers from the outside in (backlight, holder, rebate).
+    r0, r1, c0, c1 = 0, H, 0, W
+    for _ in range(3):
+        region = lg[r0:r1, c0:c1]
+        bright = np.percentile(region, 99.7)
+        if mode == "slide":
+            border = region < bright - 2.2
+        else:
+            border = (region > bright - 0.10) | (region < bright - 1.6)
+        nr0, nr1 = trim(border.mean(axis=1), r0, r1)
+        sub = border[nr0 - r0:nr1 - r0]
+        if sub.size == 0:
+            break
+        nc0, nc1 = trim(sub.mean(axis=0), c0, c1)
+        if (nr0, nr1, nc0, nc1) == (r0, r1, c0, c1):
+            break
+        r0, r1, c0, c1 = nr0, nr1, nc0, nc1
+    r0, c0 = min(r0, int(H * 0.3)), min(c0, int(W * 0.3))
+    r1, c1 = max(r1, H - int(H * 0.3)), max(c1, W - int(W * 0.3))
+    if (r1 - r0) < H * 0.4 or (c1 - c0) < W * 0.4:
+        return FULL
+    if r0 == 0 and c0 == 0 and r1 == H and c1 == W:
+        return FULL          # no border found: leave already-cropped scans alone
+    # Fine: full resolution
+    FH, FW = L.shape
+    R0, R1 = min(r0 * 2, FH), min(r1 * 2, FH)
+    C0, C1 = min(c0 * 2, FW), min(c1 * 2, FW)
+    R0, R1, C0, C1 = _refine_edges(L, R0, R1, C0, C1)
+    if (R1 - R0) < FH * 0.4 or (C1 - C0) < FW * 0.4:
+        return FULL
+    return (C0 / FW, R0 / FH, (C1 - C0) / FW, (R1 - R0) / FH)
+
+
+# --------------------------------------------------------------------------
+# Conversion
+# --------------------------------------------------------------------------
+PIVOT = 0.50      # contrast pivot in normalized density
+# Print curve: normalized density -> display value. Lifted mids and a soft
+# shoulder, similar in feel to a lab scan (and to Negative Lab Pro's default).
+CURVE_X = np.array([0.0, 0.03, 0.15, 0.30, 0.48, 0.62, 0.75, 0.86, 0.93, 1.0], np.float32)
+CURVE_Y = np.array([0.0, 0.02, 0.20, 0.42, 0.62, 0.75, 0.845, 0.91, 0.948, 0.985], np.float32)
+LOOKS = {   # print curves
+    "standard": CURVE_Y,                                                        # lab scan / NLP-like
+    "frontier": np.array([0.0, 0.01, 0.15, 0.37, 0.60, 0.755, 0.865, 0.93, 0.962, 0.99], np.float32),
+    "soft": np.array([0.035, 0.06, 0.24, 0.44, 0.62, 0.735, 0.825, 0.885, 0.925, 0.965], np.float32),
+}
+LOOK_NAMES = [("standard", "Standard"), ("frontier", "Frontier"), ("soft", "Soft")]
+LUT_N = 4096
+LOOK_LUTS = {k: np.interp(np.linspace(0, 1, LUT_N + 1, dtype=np.float32), CURVE_X, v).astype(np.float32)
+             for k, v in LOOKS.items()}
+
+
+def apply_curve(x, look):
+    """Print curve via a lookup table (several times faster than np.interp
+    on big images; identical to 1/4096)."""
+    lut = LOOK_LUTS.get(look, LOOK_LUTS["standard"])
+    idx = np.clip(x, 0.0, 1.0)
+    idx *= np.float32(LUT_N)
+    idx += np.float32(0.5)
+    return lut[idx.astype(np.int32)]
+AUTO_EXPOSURE = True       # set by the app's Auto Exposure checkbox
+EXPOSURE_TARGET = 0.80     # where the brightest 2% of the picture should land (normalized density)
+
+
+def auto_gain(img, lv, p):
+    """Auto exposure: stretch the density range so the picture's brightest
+    2% reaches a common level. Thin, flash-starved negatives come up toward
+    what a lab (or NLP) would print; dense, well-exposed ones stay put."""
+    if not AUTO_EXPOSURE or p.mode == "slide":
+        return 1.0
+    x = np.clip(normalize(_sample(img, n=120_000), lv, True), 0, 1)
+    if p.mode != "bw":
+        x = x ** np.array([p.c, p.m, p.y], np.float32)
+    hi = float(np.percentile(x.mean(axis=1), 98))
+    return float(round(min(max(EXPOSURE_TARGET / max(hi, 1e-3), 0.92), 1.6), 3))
+LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
+
+
+SLIDE_RANGE = 2.6   # log10 range a slide scan is mapped over
+
+
+def analyze(img, mode: str = "color") -> Levels:
+    lg = np.log10(np.clip(_sample(img), 1e-6, None))
+    if mode == "slide":
+        # one white point for all channels keeps the slide's own colour
+        hi = np.float32(np.percentile(lg.max(axis=1), 99.8))
+        return Levels(hi=np.full(3, hi, np.float32),
+                      lo=np.full(3, hi - SLIDE_RANGE, np.float32))
+    # ignore holder / unlit surround that the crop missed: anything far
+    # denser than the film base can't be image (helps when Auto Crop is off)
+    lum = lg.mean(axis=1)
+    keep = lum > np.percentile(lum, 99.7) - 2.0
+    if keep.sum() > 1000:
+        lg = lg[keep]
+    hi = np.percentile(lg, 99.9, axis=0)
+    lo = np.percentile(lg, 0.1, axis=0)
+    rng = np.maximum(hi - lo, 0.05)
+    return Levels(hi=(hi + 0.01 * rng).astype(np.float32),
+                  lo=(lo - 0.02 * rng).astype(np.float32))
+
+
+def normalize(img, lv: Levels, invert: bool):
+    lg = np.log10(np.clip(img, 1e-6, None))
+    span = lv.hi - lv.lo
+    if invert:
+        return (lv.hi - lg) / span          # 0 = film base (black), 1 = densest (white)
+    return (lg - lv.lo) / span
+
+
+def auto_wb(img, lv: Levels, p: Params):
+    """Match the three channels' tone curves through the midtones.
+    Each channel gets a power (its C/M/Y value) so its 20th-80th
+    percentiles line up with the others; black and white stay put.
+    Strong single-colour scenes (sunsets) may want Reset WB instead."""
+    x = np.clip(normalize(_sample(img, n=120_000), lv, p.mode != "slide"), 1e-3, 1.0)
+    a = np.log(np.percentile(x, [20, 35, 50, 65, 80], axis=0))    # 5 x 3
+    t = a.mean(axis=1, keepdims=True)
+    g = (a * t).sum(axis=0) / np.maximum((a * a).sum(axis=0), 1e-6)
+    g = 1.0 + 0.85 * (g - 1.0)                 # leave a little of the film's character
+    g = g / np.exp(np.log(g).mean())           # brightness is Density's job
+    g = np.clip(g, 0.6, 1.6)
+    return tuple(float(round(v, 2)) for v in g)
+
+
+def _srgb(lin):
+    return np.where(lin <= 0.0031308, lin * 12.92,
+                    1.055 * np.power(np.maximum(lin, 0), 1 / 2.4) - 0.055)
+
+
+WARM = np.array([1.0, 0.45, -0.9], np.float32)    # sepia direction
+COOL = np.array([-0.55, -0.05, 1.0], np.float32)  # selenium / blue-black
+
+
+def render(img, lv: Levels, p: Params) -> np.ndarray:
+    """img: linear float HxWx3 -> display (sRGB) float 0..1"""
+    if p.mode == "bw":
+        # average the three normalized layers: cleaner grain than one channel
+        x = np.clip(normalize(img, lv, True), 0.0, 1.0).mean(axis=-1) * np.float32(lv.gain)
+        x -= np.float32(p.density - 1)
+        x = PIVOT + (x - PIVOT) * np.float32(p.contrast)
+        y = apply_curve(x, p.look)
+        out = np.repeat(y[..., None], 3, axis=-1)
+        if p.tone:
+            tint = WARM if p.tone > 0 else COOL
+            out += (np.float32(0.09 * abs(p.tone)) * 4 * y * (1 - y))[..., None] * tint
+            np.clip(out, 0, 1, out=out)
+        return out
+    slide = p.mode == "slide"
+    x = np.clip(normalize(img, lv, not slide), 0.0, 1.0)
+    x = np.power(x, np.array([p.c, p.m, p.y], np.float32))   # C/M/Y filtration
+    if not slide:
+        x *= np.float32(lv.gain)
+    x -= np.float32(p.density - 1)
+    x = PIVOT + (x - PIVOT) * np.float32(p.contrast)
+    if slide:   # straight back to light: neutral settings reproduce the slide
+        lin = np.power(np.float32(10.0), np.float32(-SLIDE_RANGE) * (1.0 - np.minimum(x, 1.0)))
+        y = _srgb(lin).astype(np.float32)
+    else:
+        y = apply_curve(x, p.look)
+    if p.saturation != 1.0:
+        lum = y @ LUMA
+        y = lum[..., None] + (y - lum[..., None]) * np.float32(p.saturation)
+        np.clip(y, 0, 1, out=y)
+    return y
+
+
+def render_u8(img, lv, p):
+    return np.ascontiguousarray((render(img, lv, p) * 255 + 0.5).astype(np.uint8))
+
+
+# --------------------------------------------------------------------------
+# Straighten
+# --------------------------------------------------------------------------
+
+def straighten_region(src, angle, box, scale=1.0, step=1):
+    """Pixels of `src` rotated by `angle` degrees counter-clockwise about its
+    centre, for the window box=(x0, y0, x1, y1) of the rotated image.
+    Bilinear; float32 output divided by `scale`. Works on any dtype, so a
+    full-resolution uint16 frame can be sampled a strip at a time."""
+    H, W = src.shape[:2]
+    cx, cy = (W - 1) / 2, (H - 1) / 2
+    a = math.radians(angle)
+    ca, sa = np.float32(math.cos(a)), np.float32(math.sin(a))
+    x0, y0, x1, y1 = box
+    dx = np.arange(x0, x1, step, dtype=np.float32)[None, :] - cx
+    dy = np.arange(y0, y1, step, dtype=np.float32)[:, None] - cy
+    sx = np.clip(cx + ca * dx - sa * dy, 0, W - 1.001)
+    sy = np.clip(cy + sa * dx + ca * dy, 0, H - 1.001)
+    ix, iy = sx.astype(np.int32), sy.astype(np.int32)
+    fx, fy = sx - ix, sy - iy
+    k = np.float32(1.0 / scale)
+    gx, hx = (1 - fx) * k, fx * k
+    w00 = (gx * (1 - fy)).reshape(-1, 1)
+    w01 = (hx * (1 - fy)).reshape(-1, 1)
+    w10 = (gx * fy).reshape(-1, 1)
+    w11 = (hx * fy).reshape(-1, 1)
+    C = src.shape[2] if src.ndim == 3 else 1
+    if not src.flags.c_contiguous:      # rotated/mirrored view: gather in 2-D
+        def g(yy, xx):
+            return src[yy, xx].reshape(-1, C)
+        out = g(iy, ix) * w00
+        out += g(iy, ix + 1) * w01
+        out += g(iy + 1, ix) * w10
+        out += g(iy + 1, ix + 1) * w11
+        return out.astype(np.float32, copy=False).reshape(ix.shape + ((C,) if src.ndim == 3 else ()))
+    flat = src.reshape(-1, C)
+    i00 = (iy * W + ix).ravel()
+    out = np.empty((i00.size, C), np.float32)
+    np.multiply(flat.take(i00, axis=0), w00, out=out, casting="unsafe")
+    out += flat.take(i00 + 1, axis=0) * w01
+    i00 += W
+    out += flat.take(i00, axis=0) * w10
+    out += flat.take(i00 + 1, axis=0) * w11
+    return out.reshape(ix.shape + ((C,) if src.ndim == 3 else ()))
+
+
+def straighten(img, angle):
+    if not angle:
+        return img
+    h, w = img.shape[:2]
+    return straighten_region(img, angle, (0, 0, w, h))
+
+
+def detect_tilt(img):
+    """Angle (degrees) that squares up the film edge against the holder, or
+    None if no clear edge is found. Fits a line to the holder/film boundary
+    along each side and takes the median."""
+    L = np.log10(np.clip(img.mean(axis=2), 1e-6, None))
+    H, W = L.shape
+    found = []
+    for side in ("left", "right", "top", "bottom"):
+        A = L if side in ("left", "right") else L.T       # walk along columns of A
+        if side in ("right", "bottom"):
+            A = A[:, ::-1]
+        n_along, n_across = A.shape
+        depth = max(8, int(n_across * 0.12))
+        film = np.median(A[int(n_along * .3):int(n_along * .7), depth:depth * 2])
+        holder = np.percentile(A[:, :max(3, depth // 4)], 20)
+        if film - holder < 0.5:
+            continue                                          # no dark holder on this side
+        mid = (film + holder) / 2
+        pos, at = [], []
+        for c in np.linspace(0.1, 0.9, 41):
+            r = int(c * n_along)
+            band = np.median(A[max(0, r - 3):r + 4, :depth], axis=0)
+            idx = np.nonzero(band > mid)[0]
+            if idx.size:
+                pos.append(idx[0])
+                at.append(r)
+        if len(pos) < 15:
+            continue
+        pos, at = np.array(pos, np.float32), np.array(at, np.float32)
+        keep = np.abs(pos - np.median(pos)) < max(3.0, 3 * np.median(np.abs(pos - np.median(pos))) + 1)
+        if keep.sum() < 12:
+            continue
+        slope = np.polyfit(at[keep], pos[keep], 1)[0]
+        # a frame turned counter-clockwise by t pushes the left edge right going
+        # down (+slope), the right edge left (seen mirrored: +slope), the top edge
+        # up going right; the fix is the opposite turn
+        t = math.degrees(math.atan(slope))
+        found.append(-t if side in ("left", "bottom") else t)
+    if not found:
+        return None
+    ang = float(np.median(found))
+    if abs(ang) > 5:
+        return None
+    return round(ang, 2)
+
+
+def auto_straighten_angle(img, start=0.0):
+    """Measure, correct, and re-measure (the edge fit underestimates a
+    little each pass). Returns the total angle, or None."""
+    total = start
+    first = None
+    for _ in range(3):
+        a = detect_tilt(straighten(img, total))
+        if a is None:
+            break
+        first = True
+        total += a
+        if abs(a) < 0.05:
+            break
+    if not first or abs(total) > 6:
+        return None
+    return 0.0 if abs(total) < 0.1 else round(total, 2)   # below 0.1° isn't visible
+
+
+# --------------------------------------------------------------------------
+# Spots (dust): coordinates live in the raw scan so they survive rotating,
+# straightening and re-cropping
+# --------------------------------------------------------------------------
+
+def raw_to_work(u, v, rn, raw_hw, p, crop_xy=(0, 0)):
+    """Raw-normalized spot -> pixel position in the oriented, straightened,
+    cropped working image (whose uncropped size follows raw_hw)."""
+    if p.mirror:
+        u = 1 - u
+    for _ in range(p.rot % 4):
+        u, v = v, 1 - u
+    H, W = raw_hw if p.rot % 2 == 0 else raw_hw[::-1]
+    X, Y = u * W, v * H
+    if p.angle:
+        cx, cy = (W - 1) / 2, (H - 1) / 2
+        a = math.radians(p.angle)
+        dx, dy = X - cx, Y - cy
+        X, Y = cx + math.cos(a) * dx + math.sin(a) * dy, cy - math.sin(a) * dx + math.cos(a) * dy
+    return X - crop_xy[0], Y - crop_xy[1], rn * math.hypot(W, H)
+
+
+def work_to_raw(x, y, r, raw_hw, p, crop_xy=(0, 0)):
+    H, W = raw_hw if p.rot % 2 == 0 else raw_hw[::-1]
+    X, Y = x + crop_xy[0], y + crop_xy[1]
+    if p.angle:
+        cx, cy = (W - 1) / 2, (H - 1) / 2
+        a = math.radians(p.angle)
+        dx, dy = X - cx, Y - cy
+        X, Y = cx + math.cos(a) * dx - math.sin(a) * dy, cy + math.sin(a) * dx + math.cos(a) * dy
+    u, v = X / W, Y / H
+    for _ in range(p.rot % 4):
+        u, v = 1 - v, u
+    if p.mirror:
+        u = 1 - u
+    return u, v, r / math.hypot(W, H)
+
+
+def _maxf(a, r, axis):
+    out = a.copy()
+    for k in range(1, r + 1):
+        sl_a = [slice(None)] * 2
+        sl_b = [slice(None)] * 2
+        sl_a[axis], sl_b[axis] = slice(k, None), slice(None, -k)
+        np.maximum(out[tuple(sl_a)], a[tuple(sl_b)], out=out[tuple(sl_a)])
+        np.maximum(out[tuple(sl_b)], a[tuple(sl_a)], out=out[tuple(sl_b)])
+    return out
+
+
+def detect_dust(raw, crop=FULL):
+    """Dust and lint block light, so on the scan they are small, sharp blobs
+    darker than their surroundings. Returns candidates as rows
+    [u, v, r_norm, strength, opaque, strength/grain, busyness] in
+    raw-normalized coordinates. The threshold follows the frame's own grain."""
+    L = np.log10(np.clip(raw.mean(axis=2), 1e-6, None))
+    H, W = L.shape
+    rad = 3
+    closed = -_maxf(_maxf(-_maxf(_maxf(L, rad, 0), rad, 1), rad, 0), rad, 1)   # grey closing
+    D = closed - L
+    cx0, cy0, cx1, cy1 = crop_box(raw.shape, crop)
+    core = D[cy0 + (cy1 - cy0) // 10:cy1 - (cy1 - cy0) // 10, cx0 + (cx1 - cx0) // 10:cx1 - (cx1 - cx0) // 10]
+    sigma = 1.4826 * float(np.median(np.abs(core - np.median(core)))) + 1e-4   # grain level
+    mask = D > max(0.12, 4.5 * sigma)
+    # only inside the film area (holder and rebate are noise, not dust)
+    x0, y0, x1, y1 = crop_box(raw.shape, crop)
+    mx_, my_ = max(4, int((x1 - x0) * 0.01)), max(4, int((y1 - y0) * 0.01))
+    inside = np.zeros_like(mask)
+    inside[y0 + my_:y1 - my_, x0 + mx_:x1 - mx_] = True
+    mask &= inside
+    if mask.sum() > 30000:                       # very grainy: keep the strongest
+        mask &= D >= np.partition(D[mask], -30000)[-30000]
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return np.zeros((0, 7), np.float32)
+    floor = np.percentile(L[cy0 + (cy1 - cy0) // 10:cy1 - (cy1 - cy0) // 10,
+                            cx0 + (cx1 - cx0) // 10:cx1 - (cx1 - cx0) // 10], 0.05)
+    # connected components (8-way) over the few candidate pixels
+    idx = {(y, x): i for i, (y, x) in enumerate(zip(ys.tolist(), xs.tolist()))}
+    label = [-1] * len(idx)
+    out = []
+    diag = math.hypot(W, H)
+    for start in range(len(label)):
+        if label[start] >= 0:
+            continue
+        stack, members = [start], []
+        label[start] = start
+        while stack:
+            i = stack.pop()
+            members.append(i)
+            y, x = ys[i], xs[i]
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    j = idx.get((y + dy, x + dx))
+                    if j is not None and label[j] < 0:
+                        label[j] = start
+                        stack.append(j)
+        if len(members) > 40:
+            continue                                     # too big for dust: picture detail
+        my, mx = ys[members], xs[members]
+        strength = float(D[my, mx].max())
+        opaque = float(L[my, mx].min() < floor - 0.05)   # darker than anything in the picture
+        r = math.sqrt(len(members) / math.pi) + 1.2
+        cy_, cx_ = float(my.mean()), float(mx.mean())
+        # how busy the surroundings are: dust shows on smooth areas (sky, walls,
+        # skin); a dark dot among other detail is usually picture
+        b = int(r + 7)
+        y0_, y1_, x0_, x1_ = max(0, int(cy_) - b), min(H, int(cy_) + b + 1), max(0, int(cx_) - b), min(W, int(cx_) + b + 1)
+        yy, xx = np.mgrid[y0_:y1_, x0_:x1_]
+        dd = np.hypot(yy - cy_, xx - cx_)
+        ring = L[y0_:y1_, x0_:x1_][(dd > r + 1.5) & (dd <= r + 7)]
+        busy = float(ring.std()) if ring.size > 8 else 1.0
+        out.append([(cx_ + 0.5) / W, (cy_ + 0.5) / H, r / diag,
+                    strength, opaque, strength / sigma, busy])
+    return np.array(out, np.float32).reshape(-1, 7)
+
+
+DUST_LEVELS = [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")]
+
+
+def active_spots(frame):
+    """Hand-healed spots plus auto-detected dust for the frame's level."""
+    spots = [list(sp) for sp in frame.params.spots]
+    lvl = frame.params.dust
+    c = getattr(frame, "dust", None)
+    if lvl != "off" and c is not None and len(c):
+        # strength in log units, and against the frame's own grain (column 5)
+        # strength in log units, against the frame's grain (col 5), and only
+        # where the surroundings are smooth enough for a speck to show (col 6)
+        if lvl == "low":        # opaque specks, far above the grain
+            sel = (c[:, 3] > 0.30) & (c[:, 5] > 9) & (c[:, 4] > 0) & (c[:, 6] < 0.12)
+        elif lvl == "medium":
+            sel = (c[:, 3] > 0.22) & (c[:, 5] > 8) & ((c[:, 4] > 0) | (c[:, 6] < 0.05))
+        else:
+            sel = (c[:, 3] > 0.15) & (c[:, 5] > 6) & (c[:, 6] < 0.07)
+        spots += c[sel, :3].tolist()
+    return spots
+
+
+def heal(img, x, y, r):
+    """Replace a round spot with texture from the best-matching nearby patch,
+    feathered, with its brightness matched to the spot's surroundings.
+    Works in place on a float32 HxWx3 array; returns the box it changed."""
+    h, w = img.shape[:2]
+    R = r * 1.6 + 1.5
+    b = int(math.ceil(R))
+    tx0, ty0, tx1, ty1 = int(x) - b, int(y) - b, int(x) + b + 1, int(y) + b + 1
+    if tx0 < 0 or ty0 < 0 or tx1 > w or ty1 > h:
+        tx0, ty0, tx1, ty1 = max(tx0, 0), max(ty0, 0), min(tx1, w), min(ty1, h)
+        if tx1 - tx0 < 3 or ty1 - ty0 < 3:
+            return None
+    yy, xx = np.mgrid[ty0:ty1, tx0:tx1].astype(np.float32)
+    dist = np.hypot(xx - x, yy - y)
+    m = np.clip((R - dist) / max(R - r, 1.0), 0, 1)[..., None]
+    ring = (dist > r) & (dist <= R)
+    tgt = img[ty0:ty1, tx0:tx1]
+    if ring.sum() < 4:
+        return None
+    t_ring = tgt[ring]
+    best, best_cost = None, None
+    d = 2.4 * R + 1
+    for k in range(12):
+        th = k * math.pi / 6
+        ox, oy = int(round(d * math.cos(th))), int(round(d * math.sin(th)))
+        sx0, sy0, sx1, sy1 = tx0 + ox, ty0 + oy, tx1 + ox, ty1 + oy
+        if sx0 < 0 or sy0 < 0 or sx1 > w or sy1 > h:
+            continue
+        src = img[sy0:sy1, sx0:sx1]
+        cost = float(np.abs(np.log(src[ring] + 1e-4) - np.log(t_ring + 1e-4)).mean())
+        cost += 0.5 * float(np.log(src.std(axis=(0, 1)).mean() + 1e-4) -
+                            np.log(tgt[ring].std(axis=0).mean() + 1e-4)) ** 2
+        if best_cost is None or cost < best_cost:
+            best, best_cost = src, cost
+    if best is None:
+        return None
+    gain = np.clip((t_ring.mean(axis=0) + 1e-5) / (best[ring].mean(axis=0) + 1e-5), 0.5, 2.0)
+    img[ty0:ty1, tx0:tx1] = tgt * (1 - m) + best * gain * m
+    return tx0, ty0, tx1, ty1
+
+
+def work_image(frame, src=None, crop=True, heal_spots=True):
+    """The frame as it is converted: oriented, straightened, cropped and
+    healed, in linear light. `src` defaults to the working preview."""
+    p = frame.params
+    img = frame.preview if src is None else src
+    o = straighten(orient(img, p.rot, p.mirror), p.angle)
+    x0 = y0 = 0
+    if crop:
+        x0, y0, x1, y1 = crop_box(o.shape, p.crop)
+        o = o[y0:y1, x0:x1]
+    spots = active_spots(frame) if heal_spots else []
+    if spots:
+        o = np.array(o, np.float32, copy=True)
+        raw_hw = img.shape[:2]
+        for u, v, rn in spots:
+            x, y, r = raw_to_work(u, v, rn, raw_hw, p, (x0, y0))
+            if -r < x < o.shape[1] + r and -r < y < o.shape[0] + r:
+                heal(o, x, y, max(r, 1.0))
+    return o
+
+
+def render_tile(full, scale, p, lv, coef, spots, box, out_w):
+    """Render part of a frame from the full-resolution scan, for zooming in.
+    box = (x0, y0, x1, y1) as fractions of the working (cropped) image;
+    out_w = rough output width in pixels. Returns (uint8 image, actual box)."""
+    o = orient(full, p.rot, p.mirror)
+    FH, FW = o.shape[:2]
+    x0, y0, x1, y1 = crop_box(o.shape, p.crop)
+    w, h = x1 - x0, y1 - y0
+    bx0, by0 = max(0, int(box[0] * w)), max(0, int(box[1] * h))
+    bx1, by1 = min(w, int(math.ceil(box[2] * w))), min(h, int(math.ceil(box[3] * h)))
+    if bx1 - bx0 < 8 or by1 - by0 < 8:
+        return None, box
+    s = max(1, int((bx1 - bx0) / max(out_w, 1)))       # scan pixels per output pixel
+    step = max(1, s // 2)
+    k = max(1, int(round(s / step)))                     # anti-alias by block averaging
+    reg = straighten_region(o, p.angle, (x0 + bx0, y0 + by0, x0 + bx1, y0 + by1), scale, step) \
+        if p.angle else o[y0 + by0:y0 + by1:step, x0 + bx0:x0 + bx1:step].astype(np.float32) / np.float32(scale)
+    if coef is not None:
+        cy, cx = (FH - 1) / 2, (FW - 1) / 2
+        ys = (np.arange(y0 + by0, y0 + by1, step, dtype=np.float32)[:reg.shape[0]] - cy)[:, None]
+        xs = (np.arange(x0 + bx0, x0 + bx1, step, dtype=np.float32)[:reg.shape[1]] - cx)[None, :]
+        r = np.sqrt(ys * ys + xs * xs) / np.float32(math.hypot(cy, cx))
+        reg *= falloff_gain(r, coef)
+    if spots:
+        reg = np.ascontiguousarray(reg)
+        for u, v, rn in spots:
+            x, y, rr = raw_to_work(u, v, rn, full.shape[:2], p, (x0, y0))
+            tx, ty, tr = (x - bx0) / step, (y - by0) / step, rr / step
+            if -tr < tx < reg.shape[1] + tr and -tr < ty < reg.shape[0] + tr:
+                heal(reg, tx, ty, max(tr, 1.0))
+    if k > 1:
+        hh, ww = reg.shape[0] // k * k, reg.shape[1] // k * k
+        reg = reg[:hh, :ww].reshape(hh // k, k, ww // k, k, 3).mean(axis=(1, 3))
+    out = render_u8(reg, lv, p)
+    ex = bx0 + out.shape[1] * step * k
+    ey = by0 + out.shape[0] * step * k
+    return out, (bx0 / w, by0 / h, min(ex, w) / w, min(ey, h) / h)
+
+
+def init_frame(frame: Frame, use_auto_crop: bool):
+    p = frame.params
+    src = frame.raw_preview if frame.raw_preview is not None else frame.preview
+    oriented = straighten(orient(src, p.rot, p.mirror), p.angle)
+    p.crop = auto_crop(oriented, p.mode) if use_auto_crop else FULL
+    recalc(frame)
+
+
+def recalc(frame: Frame):
+    """Re-read the frame's own levels; colour negatives also get Auto WB.
+    Slides and B&W start neutral (C/M/Y 1.00)."""
+    p = frame.params
+    img = work_image(frame, heal_spots=False)
+    frame.levels = analyze(img, p.mode)
+    cmy = auto_wb(img, frame.levels, p) if p.mode == "color" else (1.0, 1.0, 1.0)
+    p.c, p.m, p.y = cmy
+    frame.auto_cmy = cmy
+    frame.levels.gain = auto_gain(img, frame.levels, p)
+    frame.locked = None
+
+
+def snapshot(frame: Frame):
+    return (frame, copy_params(frame.params), frame.levels, frame.auto_cmy,
+            frame.locked, frame.skip)
+
+
+def copy_params(p):
+    return replace(p, spots=[list(sp) for sp in p.spots])
+
+
+def restore(snap):
+    frame, params, levels, auto_cmy, locked, skip = snap
+    frame.params, frame.levels = copy_params(params), levels
+    frame.auto_cmy, frame.locked, frame.skip = auto_cmy, locked, skip
+
+
+def reorient_crop(crop, src_rot, src_mirror, dst_rot, dst_mirror):
+    """Express a crop made in one orientation in another orientation."""
+    c = rot_rect(crop, -src_rot)
+    if src_mirror:
+        c = mirror_rect(c)
+    if dst_mirror:
+        c = mirror_rect(c)
+    return rot_rect(c, dst_rot)
+
+
+def shape_key(img):
+    """Scan size, either way round: the lens falloff is the same when the
+    camera is turned, and it's radial so it needs no rotating."""
+    h, w = img.shape[:2]
+    return f"{max(h, w)}x{min(h, w)}"
+
+
+def to_qimage(arr_u8: np.ndarray) -> QImage:
+    h, w = arr_u8.shape[:2]
+    return QImage(arr_u8.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+
+
+def unique_path(path):
+    base, ext = os.path.splitext(path)
+    i = 1
+    while os.path.exists(path):
+        path = f"{base}_{i}{ext}"
+        i += 1
+    return path
+
+
+# --------------------------------------------------------------------------
+# Metadata: read the scan's date/camera, write sRGB + EXIF into exports
+# --------------------------------------------------------------------------
+
+def read_exif_basic(path):
+    """Make, Model and DateTimeOriginal from a TIFF-style RAW (CR2, NEF, ARW,
+    DNG, RW2, ORF, PEF...) or the TIFF blocks inside a CR3. Best effort."""
+    import struct
+    out = {}
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(1 << 20)
+    except OSError:
+        return out
+    starts = [0] if data[:2] in (b"II", b"MM") else []
+    for magic in (b"II*\x00", b"MM\x00*"):
+        k = data.find(magic, 1)
+        while k != -1 and len(starts) < 6:
+            starts.append(k)
+            k = data.find(magic, k + 1)
+    for base in starts:
+        try:
+            bo = "<" if data[base:base + 2] == b"II" else ">"
+            ifd = struct.unpack(bo + "I", data[base + 4:base + 8])[0]
+            todo = [ifd]
+            seen = set()
+            while todo:
+                off = todo.pop()
+                if off in seen or base + off + 2 > len(data):
+                    continue
+                seen.add(off)
+                n = struct.unpack(bo + "H", data[base + off:base + off + 2])[0]
+                if n > 500:
+                    continue
+                for e in range(n):
+                    p0 = base + off + 2 + e * 12
+                    tag, typ, cnt = struct.unpack(bo + "HHI", data[p0:p0 + 8])
+                    val = data[p0 + 8:p0 + 12]
+                    if tag == 0x8769 and typ in (4, 13):
+                        todo.append(struct.unpack(bo + "I", val)[0])
+                    elif typ == 2 and tag in (0x010F, 0x0110, 0x0132, 0x9003):
+                        if cnt <= 4:
+                            raw = val[:cnt]
+                        else:
+                            vo = struct.unpack(bo + "I", val)[0]
+                            raw = data[base + vo:base + vo + cnt]
+                        txt = raw.split(b"\x00")[0].decode("ascii", "ignore").strip()
+                        key = {0x010F: "make", 0x0110: "model", 0x0132: "datetime", 0x9003: "taken"}[tag]
+                        if txt and key not in out:
+                            out[key] = txt
+        except (struct.error, ValueError):
+            continue
+    return out
+
+
+_SRGB = None
+
+
+def srgb_icc():
+    global _SRGB
+    if _SRGB is None:
+        try:
+            from PySide6.QtGui import QColorSpace
+            _SRGB = bytes(QColorSpace(QColorSpace.NamedColorSpace.SRgb).iccProfile())
+        except Exception:  # noqa: BLE001
+            _SRGB = b""
+    return _SRGB
+
+
+def export_meta(src_path, info):
+    """Metadata for an exported file: the scan's date plus what the user
+    typed (film stock, camera, photographer)."""
+    import unicodedata
+
+    def ascii_(t):            # EXIF/TIFF text is plain ASCII: "Ilford Delta" not "Ilförd Délta"
+        t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode()
+        return " ".join(t.split())
+
+    ex = read_exif_basic(src_path)
+    date = ascii_(ex.get("taken") or ex.get("datetime") or "")
+    film, camera, artist = (ascii_(info.get(k, "")) for k in ("film", "camera", "artist"))
+    desc = " - ".join(v for v in (film, camera) if v)
+    return dict(date=date, film=film, camera=camera, artist=artist, description=desc,
+                software=ascii_(f"{ORG_NAME} {APP_NAME} {APP_VERSION}"))
+
+
+def save_jpeg(path, arr_u8, quality, meta):
+    """JPEG with embedded sRGB profile and EXIF (Pillow), or Qt as a fallback."""
+    try:
+        from PIL import Image
+        im = Image.fromarray(arr_u8, "RGB")
+        exif = Image.Exif()
+        if meta.get("description"):
+            exif[0x010E] = meta["description"]
+        if meta.get("camera"):
+            exif[0x0110] = meta["camera"]
+        if meta.get("artist"):
+            exif[0x013B] = meta["artist"]
+        exif[0x0131] = meta.get("software", "")
+        if meta.get("date"):
+            exif[0x0132] = meta["date"]
+            exif.get_ifd(0x8769)[0x9003] = meta["date"]
+        im.save(path, "JPEG", quality=int(quality), icc_profile=srgb_icc() or None,
+                exif=exif.tobytes(), subsampling=0 if quality >= 90 else 2, optimize=False)
+        return True
+    except ImportError:
+        q = to_qimage(arr_u8)
+        try:
+            from PySide6.QtGui import QColorSpace
+            q.setColorSpace(QColorSpace(QColorSpace.NamedColorSpace.SRgb))
+        except Exception:  # noqa: BLE001
+            pass
+        return q.save(path, "JPEG", int(quality))
+
+
+def save_tiff(path, arr_u16, meta):
+    extra = []
+    if meta.get("artist"):
+        extra.append((315, "s", 0, meta["artist"], True))
+    if meta.get("camera"):
+        extra.append((272, "s", 0, meta["camera"], True))
+    icc = srgb_icc()
+    if icc:
+        extra.append((34675, "B", len(icc), icc, True))
+    kw = dict(photometric="rgb", software=meta.get("software", ""), extratags=extra)
+    if meta.get("description"):
+        kw["description"] = meta["description"]
+    if meta.get("date"):
+        kw["datetime"] = meta["date"]
+    try:
+        tifffile.imwrite(path, arr_u16, metadata=None, **kw)
+    except TypeError:          # older tifffile without some keywords
+        tifffile.imwrite(path, arr_u16, photometric="rgb", extratags=extra)
+
+
+# --------------------------------------------------------------------------
+# Sidecars: each frame's edits saved next to its scan
+# --------------------------------------------------------------------------
+SIDECAR_EXT = ".negconv.json"
+
+
+def _sidecar_fallback(path):
+    import hashlib
+    from PySide6.QtCore import QStandardPaths
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    h = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()[:20]
+    return os.path.join(base or os.path.expanduser("~"), "sidecars", h + ".json")
+
+
+def save_sidecar(frame):
+    p = frame.params
+    data = {
+        "app": APP_NAME, "version": APP_VERSION, "file": frame.name,
+        "params": {**asdict(p), "crop": list(p.crop), "spots": [list(map(float, sp)) for sp in p.spots]},
+        "levels": None if frame.levels is None else {
+            "hi": [float(v) for v in frame.levels.hi], "lo": [float(v) for v in frame.levels.lo],
+            "gain": float(frame.levels.gain)},
+        "auto_cmy": list(map(float, frame.auto_cmy)), "locked": frame.locked, "skip": frame.skip,
+    }
+    text = json.dumps(data, indent=1)
+    for target in (frame.path + SIDECAR_EXT, _sidecar_fallback(frame.path)):
+        try:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            tmp = target + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, target)
+            return target
+        except OSError:
+            continue
+    return None
+
+
+def load_sidecar(path):
+    for target in (path + SIDECAR_EXT, _sidecar_fallback(path)):
+        try:
+            with open(target, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def apply_sidecar(frame, data):
+    """Restore saved edits. Returns True if levels were restored too."""
+    known = {f for f in Params.__dataclass_fields__}
+    pd = {k: v for k, v in (data.get("params") or {}).items() if k in known}
+    if "crop" in pd:
+        pd["crop"] = tuple(float(v) for v in pd["crop"])
+    if "spots" in pd:
+        pd["spots"] = [list(map(float, sp)) for sp in pd["spots"]]
+    frame.params = Params(**pd)
+    frame.skip = bool(data.get("skip", False))
+    frame.locked = data.get("locked")
+    if data.get("auto_cmy"):
+        frame.auto_cmy = tuple(float(v) for v in data["auto_cmy"])
+    lv = data.get("levels")
+    if lv:
+        frame.levels = Levels(hi=np.array(lv["hi"], np.float32), lo=np.array(lv["lo"], np.float32),
+                              gain=float(lv.get("gain", 1.0)))
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------
+# Workers
+# --------------------------------------------------------------------------
+
+class Loader(QThread):
+    loaded = Signal(object, object)          # frame, error or None
+
+    def __init__(self, frames, use_auto_crop, mode="color", lens=None):
+        super().__init__()
+        self.frames = frames
+        self.use_auto_crop = use_auto_crop
+        self.mode = mode
+        self.lens = lens or {}          # "HxW" -> falloff coef to apply
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, min(4, os.cpu_count() or 2, len(self.frames)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:   # LibRaw runs in parallel
+            list(pool.map(self._one, self.frames))
+        prune_preview_cache()
+
+    def _one(self, f):
+        if True:
+            try:
+                raw = cached_preview(f.path)
+                f.raw_preview = raw
+                saved = load_sidecar(f.path)
+                mode = (saved or {}).get("params", {}).get("mode", self.mode)
+                crop = auto_crop(raw, mode)
+                if mode != "slide":
+                    f.env = lens_envelope(raw, crop)
+                f.dust = detect_dust(raw, crop)
+                f.preview = lens_correct(raw, self.lens.get(shape_key(raw)))
+                f.thumb_src = downscale(f.preview, THUMB_SRC_MAX)
+                if saved:                       # pick up where you left off
+                    f.touched = True
+                    if not apply_sidecar(f, saved):
+                        recalc(f)
+                else:
+                    f.params.mode = self.mode
+                    f.params.crop = crop if self.use_auto_crop else FULL
+                    recalc(f)
+                self.loaded.emit(f, None)
+            except Exception as e:  # noqa: BLE001
+                f.preview = None
+                self.loaded.emit(f, str(e))
+
+
+def fit_megapixels(w, h, max_mp):
+    """Size that fits within max_mp megapixels (0 = no limit)."""
+    if not max_mp or w * h <= max_mp * 1e6:
+        return w, h
+    k = math.sqrt(max_mp * 1e6 / (w * h))
+    return max(1, int(w * k)), max(1, int(h * k))
+
+
+def resize_u16(arr, w, h):
+    """High-quality downscale of a uint16 RGB array via Qt's RGBA64 path."""
+    H, W = arr.shape[:2]
+    rgba = np.empty((H, W, 4), np.uint16)
+    rgba[..., :3] = arr
+    rgba[..., 3] = 65535
+    q = QImage(rgba.data, W, H, W * 8, QImage.Format.Format_RGBA64)
+    q = q.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                 Qt.TransformationMode.SmoothTransformation)
+    bpl = q.bytesPerLine()
+    buf = np.frombuffer(q.constBits(), np.uint16, count=bpl // 2 * h)
+    return buf.reshape(h, bpl // 2)[:, : w * 4].reshape(h, w, 4)[..., :3].copy()
+
+
+class FullLoader(QThread):
+    """Reads one frame's full-resolution scan for zooming."""
+    loaded = Signal(object, object, float)      # frame, array, scale
+
+    def __init__(self, frame):
+        super().__init__()
+        self.frame = frame
+
+    def run(self):
+        try:
+            arr, scale = read_array(self.frame.path, preview=False)
+            self.loaded.emit(self.frame, arr, float(scale))
+        except Exception:  # noqa: BLE001
+            self.loaded.emit(self.frame, None, 1.0)
+
+
+class TileWorker(QThread):
+    done = Signal(int, object, object, object)   # request id, frame, QImage, box
+
+    def __init__(self, req, frame, full, scale, p, lv, coef, spots, box, out_w):
+        super().__init__()
+        self.args = (req, frame, full, scale, p, lv, coef, spots, box, out_w)
+
+    def run(self):
+        req, frame, full, scale, p, lv, coef, spots, box, out_w = self.args
+        try:
+            out, real = render_tile(full, scale, p, lv, coef, spots, box, out_w)
+            self.done.emit(req, frame, None if out is None else to_qimage(out), real)
+        except Exception:  # noqa: BLE001
+            self.done.emit(req, frame, None, box)
+
+
+class Exporter(QThread):
+    progress = Signal(int, str)
+    finished_all = Signal(list, list)
+
+    def __init__(self, jobs, outdir, fmt="jpg", quality=92, max_mp=0.0, info=None):
+        super().__init__()
+        self.jobs, self.outdir, self.fmt = jobs, outdir, fmt
+        self.quality, self.max_mp = int(quality), float(max_mp)
+        self.info = info or {}
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor
+        cores = os.cpu_count() or 2
+        # a few frames at once (each holds a full-size scan, ~300 MB), and
+        # every frame's strips spread over the remaining cores
+        job_workers = max(1, min(len(self.jobs), 3 if cores >= 8 else 2 if cores >= 4 else 1))
+        done, errors = [None] * len(self.jobs), []
+        lock = threading.Lock()
+        count = [0]
+
+        def one(i):
+            job = tuple(self.jobs[i]) + (None, [])[len(self.jobs[i]) - 3:]
+            path, p, lv, coef, spots = job[:5]
+            name = os.path.basename(path)
+            if self._cancel.is_set():
+                return
+            try:
+                done[i] = self._export_one(path, p, lv, coef, spots or [])
+            except Exception as e:  # noqa: BLE001
+                if not self._cancel.is_set():
+                    with lock:
+                        errors.append(f"{name}: {e}")
+            with lock:
+                count[0] += 1
+                nxt = next((os.path.basename(j[0]) for j in self.jobs[count[0]:count[0] + 1]), "")
+                self.progress.emit(count[0], nxt)
+
+        self.progress.emit(0, os.path.basename(self.jobs[0][0]) if self.jobs else "")
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, min(8, cores))) as strips, \
+                    ThreadPoolExecutor(max_workers=job_workers) as frames:
+                self._strips = strips
+                list(frames.map(one, range(len(self.jobs))))
+        except Exception as e:  # noqa: BLE001 - never leave the progress dialog hanging
+            errors.append(str(e))
+        self.progress.emit(len(self.jobs), "")
+        self.finished_all.emit([d for d in done if d], errors)
+
+    def _decode(self, path, p):
+        """Full-size scan, or LibRaw's 2x2 half-size one when the export is
+        capped at a quarter of the pixels anyway (about twice as fast to
+        decode and four times less to convert, at no visible cost)."""
+        arr, scale = read_array(path, preview=False) if not self._can_halve(path, p) \
+            else read_array(path, preview=True)
+        return arr, scale
+
+    def _can_halve(self, path, p):
+        if not self.max_mp or os.path.splitext(path)[1].lower() not in RAW_EXTS or rawpy is None:
+            return False
+        try:
+            with rawpy.imread(path) as raw:
+                H, W = raw.sizes.height, raw.sizes.width
+                if raw.sizes.flip in (5, 6):        # portrait camera orientation
+                    H, W = W, H
+        except Exception:  # noqa: BLE001
+            return False
+        if p.rot % 2:
+            H, W = W, H
+        w, h = int(W * p.crop[2]), int(H * p.crop[3])
+        nw, _ = fit_megapixels(w, h, self.max_mp)
+        return nw * 2 <= w
+
+    def _export_one(self, path, p, lv, coef, spots):
+        arr, scale = self._decode(path, p)
+        raw_hw = arr.shape[:2]
+        arr = np.ascontiguousarray(orient(arr, p.rot, p.mirror))
+        FH, FW = arr.shape[:2]
+        x0, y0, x1, y1 = crop_box(arr.shape, p.crop)
+        w, h = x1 - x0, y1 - y0
+
+        def region(bx0, by0, bx1, by1):
+            """Linear, lens-corrected, straightened pixels for a box given in
+            crop coordinates."""
+            gx0, gy0, gx1, gy1 = x0 + bx0, y0 + by0, x0 + bx1, y0 + by1
+            if p.angle:
+                reg = straighten_region(arr, p.angle, (gx0, gy0, gx1, gy1), scale)
+            else:
+                reg = arr[gy0:gy1, gx0:gx1].astype(np.float32) / np.float32(scale)
+            if coef is not None:
+                reg *= falloff_gain_box(FH, FW, gy0, gy1, gx0, gx1, coef)
+            return reg
+
+        # heal spots first, as small patches pasted in while rendering
+        patches = []
+        for u, v, rn in spots:
+            x, y, r = raw_to_work(u, v, rn, raw_hw, p, (x0, y0))
+            r = max(r, 1.0)
+            reach = int(r * 1.6 * 3.8 + 6)
+            bx0, by0 = max(0, int(x) - reach), max(0, int(y) - reach)
+            bx1, by1 = min(w, int(x) + reach + 1), min(h, int(y) + reach + 1)
+            if bx1 - bx0 < 4 or by1 - by0 < 4:
+                continue
+            reg = region(bx0, by0, bx1, by1)
+            box = heal(reg, x - bx0, y - by0, r)
+            if box:
+                tx0, ty0, tx1, ty1 = box
+                patches.append((bx0 + tx0, by0 + ty0, reg[ty0:ty1, tx0:tx1].copy()))
+
+        bits = 16 if self.fmt == "tif" else 8
+        dtype, maxv = (np.uint16, 65535) if bits == 16 else (np.uint8, 255)
+        out = np.empty((h, w, 3), dtype)
+        step = 128
+
+        def strip(r0):
+            if self._cancel.is_set():
+                return
+            r1 = min(h, r0 + step)
+            chunk = region(0, r0, w, r1)
+            for px, py, patch in patches:
+                ph, pw = patch.shape[:2]
+                a, b = max(py, r0), min(py + ph, r1)
+                if a < b:
+                    chunk[a - r0:b - r0, px:px + pw] = patch[a - py:b - py, :w - px]
+            y = render(chunk, lv, p)
+            y *= np.float32(maxv)
+            y += np.float32(0.5)
+            out[r0:r1] = y.astype(dtype)
+
+        pool = getattr(self, "_strips", None)
+        if pool is not None:
+            list(pool.map(strip, range(0, h, step)))
+        else:
+            for r0 in range(0, h, step):
+                strip(r0)
+        if self._cancel.is_set():
+            raise RuntimeError("cancelled")
+        arr = None                       # free the full-size scan before resizing / saving
+
+        nw, nh = fit_megapixels(w, h, self.max_mp)
+        meta = export_meta(path, self.info)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if bits == 16:
+            if (nw, nh) != (w, h):
+                out = resize_u16(out, nw, nh)
+            dest = unique_path(os.path.join(self.outdir, stem + ".tif"))
+            save_tiff(dest, out, meta)
+        else:
+            if (nw, nh) != (w, h):
+                q = to_qimage(out).scaled(nw, nh, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                          Qt.TransformationMode.SmoothTransformation)
+                q = q.convertToFormat(QImage.Format.Format_RGB888)
+                bpl = q.bytesPerLine()
+                out = np.frombuffer(q.constBits(), np.uint8, count=bpl * nh).reshape(nh, bpl)[:, :nw * 3] \
+                        .reshape(nh, nw, 3).copy()
+            dest = unique_path(os.path.join(self.outdir, stem + ".jpg"))
+            if not save_jpeg(dest, out, self.quality, meta):
+                raise RuntimeError("could not write JPEG")
+        return dest
+
+
+class ExportDialog(QDialog):
+    """Format, JPEG quality, megapixel cap and the new output folder."""
+
+    def __init__(self, parent, count, default_parent, settings):
+        super().__init__(parent)
+        self.settings = settings
+        self.setWindowTitle("Export")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(14)
+
+        head = QLabel(f"Export {count} image{'s' if count != 1 else ''}")
+        head.setObjectName("dlghead")
+        lay.addWidget(head)
+        bar = QFrame()
+        bar.setObjectName("redrule")
+        lay.addWidget(bar)
+
+        g = QGridLayout()
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(12)
+        lay.addLayout(g)
+
+        g.addWidget(self._lab("Format"), 0, 0)
+        self.fmt = QComboBox()
+        self.fmt.addItem("JPEG", "jpg")
+        self.fmt.addItem("TIFF 16-bit", "tif")
+        self.fmt.setCurrentIndex(max(0, self.fmt.findData(settings.value("exp_fmt", "jpg"))))
+        g.addWidget(self.fmt, 0, 1, 1, 2)
+
+        g.addWidget(self._lab("Quality"), 1, 0)
+        self.quality = QSlider(Qt.Orientation.Horizontal)
+        self.quality.setRange(1, 100)
+        self.quality.setValue(settings.value("exp_quality", 92, type=int))
+        self.q_label = QLabel()
+        self.q_label.setFixedWidth(40)
+        self.q_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.quality.valueChanged.connect(lambda v: self.q_label.setText(str(v)))
+        self.q_label.setText(str(self.quality.value()))
+        g.addWidget(self.quality, 1, 1)
+        g.addWidget(self.q_label, 1, 2)
+
+        g.addWidget(self._lab("Max size"), 2, 0)
+        self.mp = QDoubleSpinBox()
+        self.mp.setRange(0.0, 400.0)
+        self.mp.setDecimals(1)
+        self.mp.setSingleStep(1.0)
+        self.mp.setSuffix(" MP")
+        self.mp.setSpecialValueText("Full resolution")
+        self.mp.setValue(settings.value("exp_mp", 0.0, type=float))
+        g.addWidget(self.mp, 2, 1)
+        hint = QLabel("0 = full")
+        hint.setObjectName("muted")
+        g.addWidget(hint, 2, 2)
+
+        g.addWidget(self._lab("Save in"), 3, 0)
+        self.parent_dir = QLineEdit(settings.value("exp_parent", default_parent))
+        g.addWidget(self.parent_dir, 3, 1)
+        browse = button("Choose…", self._browse)
+        g.addWidget(browse, 3, 2)
+
+        g.addWidget(self._lab("New folder"), 4, 0)
+        self.folder = QLineEdit(f"Converted {datetime.now():%Y-%m-%d %H%M}")
+        g.addWidget(self.folder, 4, 1, 1, 2)
+
+        g.addWidget(self._lab("Film stock"), 5, 0)
+        self.film = QLineEdit(settings.value("exp_film", ""))
+        self.film.setPlaceholderText("e.g. Kodak Portra 400")
+        g.addWidget(self.film, 5, 1, 1, 2)
+        g.addWidget(self._lab("Camera"), 6, 0)
+        self.camera = QLineEdit(settings.value("exp_camera", ""))
+        self.camera.setPlaceholderText("e.g. Pentax K1000")
+        g.addWidget(self.camera, 6, 1, 1, 2)
+        g.addWidget(self._lab("Photographer"), 7, 0)
+        self.artist = QLineEdit(settings.value("exp_artist", ""))
+        self.artist.setPlaceholderText("optional")
+        g.addWidget(self.artist, 7, 1, 1, 2)
+        note = QLabel("Saved into every file with the sRGB colour profile and the scan's date.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        g.addWidget(note, 8, 1, 1, 2)
+
+        self.open_after = QCheckBox("Open folder when done")
+        self.open_after.setChecked(settings.value("exp_open", True, type=bool))
+        g.addWidget(self.open_after, 9, 1, 1, 2)
+        g.setColumnStretch(1, 1)
+
+        self.fmt.currentIndexChanged.connect(self._fmt_changed)
+        self._fmt_changed()
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("Cancel", self.reject)
+        ok = button("Export", self.accept, "primary")
+        ok.setDefault(True)
+        cancel.setFixedWidth(110)
+        ok.setFixedWidth(110)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        lay.addSpacing(6)
+        lay.addLayout(row)
+
+    @staticmethod
+    def _lab(t):
+        lab = QLabel(t)
+        lab.setObjectName("muted")
+        return lab
+
+    def _fmt_changed(self):
+        jpg = self.fmt.currentData() == "jpg"
+        self.quality.setEnabled(jpg)
+        self.q_label.setEnabled(jpg)
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Save exports in", self.parent_dir.text())
+        if d:
+            self.parent_dir.setText(d)
+
+    def accept(self):
+        parent = self.parent_dir.text().strip()
+        name = "".join(ch for ch in self.folder.text().strip()
+                       if ch.isalnum() or ch in " ._-").strip() or "Converted"
+        if not os.path.isdir(parent):
+            QMessageBox.warning(self, "Export", "Choose a folder that exists to save in.")
+            return
+        dest = os.path.join(parent, name)
+        n = 2
+        while os.path.exists(dest):
+            dest = os.path.join(parent, f"{name} {n}")
+            n += 1
+        try:
+            os.makedirs(dest)
+        except OSError as e:
+            QMessageBox.warning(self, "Export", f"Couldn't create the folder:\n{e}")
+            return
+        self.dest = dest
+        s = self.settings
+        s.setValue("exp_fmt", self.fmt.currentData())
+        s.setValue("exp_quality", self.quality.value())
+        s.setValue("exp_mp", self.mp.value())
+        s.setValue("exp_parent", parent)
+        s.setValue("exp_open", self.open_after.isChecked())
+        s.setValue("exp_film", self.film.text().strip())
+        s.setValue("exp_camera", self.camera.text().strip())
+        s.setValue("exp_artist", self.artist.text().strip())
+        super().accept()
+
+    def options(self):
+        return dict(fmt=self.fmt.currentData(), quality=self.quality.value(),
+                    max_mp=self.mp.value(),
+                    info=dict(film=self.film.text().strip(), camera=self.camera.text().strip(),
+                              artist=self.artist.text().strip()))
+
+
+class PasteDialog(QDialog):
+    """Choose which settings to paste, and onto which images."""
+
+    GROUPS = [
+        ("tone", "Tone", "Contrast, Density, Saturation / Tone, Look", True),
+        ("colour", "Colour adjustments", "C/M/Y trims, added on top of each image's own Auto WB", True),
+        ("lock", "Lock colour to this frame",
+         "Use this frame's film reading and white balance for all of them. "
+         "Best for one roll shot in the same light", False),
+        ("film", "Film type", "Color negative / Black & white / Slide", True),
+        ("rotation", "Rotation, flip & straighten", "", False),
+        ("dust", "Dust removal level", "The automatic dust setting (not hand-healed spots)", True),
+        ("crop", "Crop", "Same crop box on every image", False),
+    ]
+
+    def __init__(self, parent, src_name, n_selected, n_all, settings):
+        super().__init__(parent)
+        self.settings = settings
+        self.setWindowTitle("Paste Settings")
+        self.setMinimumWidth(500)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(10)
+        head = QLabel(f"Paste settings from {src_name}")
+        head.setObjectName("dlghead")
+        lay.addWidget(head)
+        rule = QFrame()
+        rule.setObjectName("redrule")
+        lay.addWidget(rule)
+
+        self.boxes = {}
+        for key, label, hint, default in self.GROUPS:
+            cb = QCheckBox(label.replace("&", "&&"))
+            cb.setChecked(settings.value(f"paste_{key}", default, type=bool))
+            lay.addWidget(cb)
+            if hint:
+                h = QLabel(hint)
+                h.setObjectName("muted")
+                h.setWordWrap(True)
+                h.setContentsMargins(25, 0, 0, 4)
+                lay.addWidget(h)
+            self.boxes[key] = cb
+        self.boxes["lock"].toggled.connect(self._lock_toggled)
+        self._lock_toggled(self.boxes["lock"].isChecked())
+
+        lay.addSpacing(6)
+        to = QLabel("Paste to")
+        to.setObjectName("muted")
+        lay.addWidget(to)
+        self.r_sel = QRadioButton(f"Selected images ({n_selected})")
+        self.r_all = QRadioButton(f"All other images ({n_all})")
+        self.r_sel.setEnabled(n_selected > 0)
+        (self.r_sel if n_selected > 1 else self.r_all).setChecked(True)
+        lay.addWidget(self.r_sel)
+        lay.addWidget(self.r_all)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("Cancel", self.reject)
+        ok = button("Paste", self.accept, "primary")
+        ok.setDefault(True)
+        cancel.setFixedWidth(110)
+        ok.setFixedWidth(110)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        lay.addSpacing(8)
+        lay.addLayout(row)
+
+    def _lock_toggled(self, on):
+        # locking already carries this frame's colour, so the trims option is moot
+        self.boxes["colour"].setEnabled(not on)
+
+    def accept(self):
+        for key, cb in self.boxes.items():
+            self.settings.setValue(f"paste_{key}", cb.isChecked())
+        super().accept()
+
+    def options(self):
+        o = {k: cb.isChecked() and cb.isEnabled() for k, cb in self.boxes.items()}
+        o["selected"] = self.r_sel.isChecked()
+        return o
+
+
+# --------------------------------------------------------------------------
+# Widgets
+# --------------------------------------------------------------------------
+
+class ImageView(QWidget):
+    """Preview with an optional crop editor and a spot-healing brush."""
+    cropEdited = Signal()
+    healAdd = Signal(float, float, float)      # x, y, radius in image pixels
+    healRemove = Signal(float, float)
+    viewChanged = Signal()                     # zoom or pan changed
+    ZOOMS = {1: 3.0, 2: 10.0, 3: 16.0}         # single / double / triple click
+
+    def __init__(self):
+        super().__init__()
+        self.heal_mode = False
+        self.brush = 6.0                       # radius in image pixels
+        self.spots_px = []                     # [(x, y, r, manual)] for drawing
+        self._cursor = None
+        self.setMouseTracking(True)
+        self._pix: QPixmap | None = None
+        self.zoom = 1.0                        # 1 = fit to window
+        self.center = (0.5, 0.5)               # view centre, fractions of the image
+        self.hires = None                      # (QPixmap, box) from the full-res scan
+        self._press = None
+        self._panned = False
+        self._clicks = 0
+        self._click_pos = None
+        self._click_timer = QTimer(self, singleShot=True)
+        self._click_timer.timeout.connect(self._clicks_done)
+        self.message = "Add images or drop RAW files here"
+        self.crop_mode = False
+        self.crop = FULL
+        self.ratio: float | None = None
+        self._drag = None
+        self.setMinimumSize(360, 300)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_pixmap(self, pix):
+        self._pix = pix
+        self.update()
+
+    def image_rect(self) -> QRectF:
+        if not self._pix:
+            return QRectF()
+        W, H = self.width(), self.height()
+        pw, ph = self._pix.width(), self._pix.height()
+        s = min(W / pw, H / ph) * self.zoom
+        w, h = pw * s, ph * s
+        if self.zoom <= 1.0:
+            return QRectF((W - w) / 2, (H - h) / 2, w, h)
+        cx, cy = self._clamped_center(w, h)
+        return QRectF(W / 2 - cx * w, H / 2 - cy * h, w, h)
+
+    def _clamped_center(self, w, h):
+        W, H = self.width(), self.height()
+        cx, cy = self.center
+        cx = 0.5 if w <= W else min(max(cx, W / 2 / w), 1 - W / 2 / w)
+        cy = 0.5 if h <= H else min(max(cy, H / 2 / h), 1 - H / 2 / h)
+        return cx, cy
+
+    # --- zoom ---
+    def visible_box(self):
+        """Visible part of the image as fractions (x0, y0, x1, y1)."""
+        r = self.image_rect()
+        if r.width() <= 0:
+            return (0, 0, 1, 1)
+        x0 = max(0.0, -r.x() / r.width())
+        y0 = max(0.0, -r.y() / r.height())
+        x1 = min(1.0, (self.width() - r.x()) / r.width())
+        y1 = min(1.0, (self.height() - r.y()) / r.height())
+        return (x0, y0, x1, y1)
+
+    def zoom_to(self, level, pos=None):
+        if not self._pix:
+            return
+        r = self.image_rect()
+        if pos is None:
+            pos = QPointF(self.width() / 2, self.height() / 2)
+        u = (pos.x() - r.x()) / max(r.width(), 1)
+        v = (pos.y() - r.y()) / max(r.height(), 1)
+        self.zoom = float(level)
+        if level > 1.0:
+            nr = self.image_rect()
+            # keep the clicked point under the cursor
+            self.center = ((self.width() / 2 - (pos.x() - u * nr.width())) / nr.width(),
+                           (self.height() / 2 - (pos.y() - v * nr.height())) / nr.height())
+            self.center = self._clamped_center(nr.width(), nr.height())
+        else:
+            self.center = (0.5, 0.5)
+            self.hires = None
+        self.update()
+        self.viewChanged.emit()
+
+    def reset_zoom(self):
+        self.zoom, self.center, self.hires = 1.0, (0.5, 0.5), None
+        self.update()
+
+    def set_hires(self, pix, box):
+        self.hires = (pix, box) if pix is not None else None
+        self.update()
+
+    def _clicks_done(self):
+        n, pos = self._clicks, self._click_pos
+        self._clicks = 0
+        if self.zoom > 1.0 and n == 1:
+            self.zoom_to(1.0)
+        else:
+            self.zoom_to(self.ZOOMS[min(n, 3)], pos)
+
+    def mouseDoubleClickEvent(self, e):
+        self.mousePressEvent(e)          # count it like any other click
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(BG))
+        if not self._pix:
+            p.setPen(QColor(MUTED))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.message)
+            return
+        r = self.image_rect()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.zoom < 6)
+        p.drawPixmap(r, self._pix, QRectF(self._pix.rect()))
+        if self.zoom > 1.0 and self.hires is not None:
+            hp, (bx0, by0, bx1, by1) = self.hires
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawPixmap(QRectF(r.x() + bx0 * r.width(), r.y() + by0 * r.height(),
+                                (bx1 - bx0) * r.width(), (by1 - by0) * r.height()),
+                         hp, QRectF(hp.rect()))
+        if self.zoom > 1.0:
+            p.setPen(QColor(TEXT))
+            p.fillRect(QRectF(10, 10, 64, 24), QColor(0, 0, 0, 150))
+            p.drawText(QRectF(10, 10, 64, 24), Qt.AlignmentFlag.AlignCenter, f"{self.zoom:g}×")
+        if self.crop_mode:
+            x, y, w, h = self.crop
+            cr = QRectF(r.x() + x * r.width(), r.y() + y * r.height(),
+                        w * r.width(), h * r.height())
+            shade = QColor(0, 0, 0, 160)
+            p.fillRect(QRectF(r.left(), r.top(), r.width(), cr.top() - r.top()), shade)
+            p.fillRect(QRectF(r.left(), cr.bottom(), r.width(), r.bottom() - cr.bottom()), shade)
+            p.fillRect(QRectF(r.left(), cr.top(), cr.left() - r.left(), cr.height()), shade)
+            p.fillRect(QRectF(cr.right(), cr.top(), r.right() - cr.right(), cr.height()), shade)
+            p.setPen(QPen(QColor(255, 255, 255, 70), 1))
+            for t in (1 / 3, 2 / 3):
+                p.drawLine(int(cr.left() + cr.width() * t), int(cr.top()),
+                           int(cr.left() + cr.width() * t), int(cr.bottom()))
+                p.drawLine(int(cr.left()), int(cr.top() + cr.height() * t),
+                           int(cr.right()), int(cr.top() + cr.height() * t))
+            p.setPen(QPen(QColor(accent()), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(cr)
+        if self.heal_mode:
+            k = r.width() / self._pix.width()
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for x, y, rad, manual in self.spots_px:
+                p.setPen(QPen(QColor(255, 255, 255, 200) if manual else QColor(255, 200, 0, 170), 1))
+                p.drawEllipse(QRectF(r.x() + (x - rad) * k, r.y() + (y - rad) * k, 2 * rad * k, 2 * rad * k))
+            if self._cursor is not None:
+                cx, cy = self._cursor.x(), self._cursor.y()
+                rad = self.brush * k
+                p.setPen(QPen(QColor(accent()), 2))
+                p.drawEllipse(QRectF(cx - rad, cy - rad, 2 * rad, 2 * rad))
+
+    # --- healing brush ---
+    def _to_image(self, pos):
+        r = self.image_rect()
+        k = self._pix.width() / max(r.width(), 1)
+        return (pos.x() - r.x()) * k, (pos.y() - r.y()) * k
+
+    def wheelEvent(self, e):
+        if self.heal_mode and self._pix:
+            step = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+            self.brush = min(max(self.brush * step, 1.5), 80.0)
+            self.update()
+            e.accept()
+        else:
+            super().wheelEvent(e)
+
+    def leaveEvent(self, _):
+        self._cursor = None
+        self.update()
+
+    # --- crop interaction ---
+    def _norm(self, pos):
+        r = self.image_rect()
+        nx = (pos.x() - r.x()) / max(r.width(), 1)
+        ny = (pos.y() - r.y()) / max(r.height(), 1)
+        return min(max(nx, 0.0), 1.0), min(max(ny, 0.0), 1.0)
+
+    def mousePressEvent(self, e):
+        if self.heal_mode and self._pix:
+            x, y = self._to_image(e.position())
+            if not (0 <= x < self._pix.width() and 0 <= y < self._pix.height()):
+                return
+            alt = bool(e.modifiers() & Qt.KeyboardModifier.AltModifier)
+            if e.button() == Qt.MouseButton.RightButton or alt:
+                self.healRemove.emit(x, y)
+            elif e.button() == Qt.MouseButton.LeftButton:
+                self.healAdd.emit(x, y, self.brush)
+            return
+        if not self.crop_mode and self._pix and e.button() == Qt.MouseButton.LeftButton:
+            self._press = (e.position(), self.center)
+            self._panned = False
+            return
+        if not (self.crop_mode and self._pix) or e.button() != Qt.MouseButton.LeftButton:
+            return
+        nx, ny = self._norm(e.position())
+        x, y, w, h = self.crop
+        if self.crop != FULL and x < nx < x + w and y < ny < y + h:
+            self._drag = ("move", nx, ny, self.crop)
+        else:
+            self._drag = ("new", nx, ny, self.crop)
+
+    def mouseMoveEvent(self, e):
+        if self.heal_mode:
+            self._cursor = e.position()
+            self.update()
+            return
+        if self._press is not None:
+            start, c0 = self._press
+            d = e.position() - start
+            if abs(d.x()) + abs(d.y()) > 4:
+                self._panned = True
+            if self._panned and self.zoom > 1.0:
+                r = self.image_rect()
+                self.center = (c0[0] - d.x() / r.width(), c0[1] - d.y() / r.height())
+                self.center = self._clamped_center(r.width(), r.height())
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+            return
+        if not self._drag:
+            return
+        mode, sx, sy, start = self._drag
+        nx, ny = self._norm(e.position())
+        if mode == "move":
+            x, y, w, h = start
+            x = min(max(x + nx - sx, 0.0), 1.0 - w)
+            y = min(max(y + ny - sy, 0.0), 1.0 - h)
+            self.crop = (x, y, w, h)
+        else:
+            rect = self._rect_from(sx, sy, nx, ny)
+            if rect[2] > 0.02 and rect[3] > 0.02:
+                self.crop = rect
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._press is not None:
+            self._press = None
+            if self._panned:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.viewChanged.emit()
+            else:
+                self._clicks += 1
+                self._click_pos = e.position()
+                self._click_timer.start(QApplication.styleHints().mouseDoubleClickInterval())
+            return
+        if self._drag:
+            self._drag = None
+            self.cropEdited.emit()
+
+    def _rect_from(self, x0, y0, x1, y1):
+        r = self.image_rect()
+        pw, ph = r.width(), r.height()
+        dx, dy = (x1 - x0) * pw, (y1 - y0) * ph
+        if self.ratio:
+            sx = 1 if dx >= 0 else -1
+            sy = 1 if dy >= 0 else -1
+            adx, ady = abs(dx), abs(dy)
+            if adx >= ady:
+                ady = adx / self.ratio
+            else:
+                adx = ady / self.ratio
+            availx = ((1 - x0) if sx > 0 else x0) * pw
+            availy = ((1 - y0) if sy > 0 else y0) * ph
+            k = min(1.0, availx / adx if adx else 1.0, availy / ady if ady else 1.0)
+            dx, dy = sx * adx * k, sy * ady * k
+        x1, y1 = x0 + dx / pw, y0 + dy / ph
+        return (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+
+    def fit_ratio(self):
+        if not (self.ratio and self._pix):
+            return
+        x, y, w, h = self.crop
+        pw, ph = self._pix.width(), self._pix.height()
+        cw, ch = w * pw, h * ph
+        if cw >= ch:
+            nw, nh = cw, cw / self.ratio
+            if nh > ch:
+                nw, nh = ch * self.ratio, ch
+        else:
+            nw, nh = ch / self.ratio, ch
+            if nw > cw:
+                nw, nh = cw, cw * self.ratio
+        nw, nh = nw / pw, nh / ph
+        self.crop = (x + (w - nw) / 2, y + (h - nh) / 2, nw, nh)
+        self.update()
+
+
+class HistogramWidget(QWidget):
+    """RGB histogram of the converted preview. The corner triangles light up
+    when shadows (left) or highlights (right) are clipping; click to show
+    clipped areas on the image (same as J)."""
+    clicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(240, 64)
+        self.hist = None
+        self.clip_lo = self.clip_hi = 0.0
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Histogram — click (or press J) to show clipped areas")
+
+    def set_data(self, hist, clip_lo, clip_hi):
+        self.hist, self.clip_lo, self.clip_hi = hist, clip_lo, clip_hi
+        self.update()
+
+    def mousePressEvent(self, _):
+        self.clicked.emit()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#0E0E0E"))
+        p.setPen(QPen(QColor(LINE), 1))
+        p.drawRect(0, 0, w - 1, h - 1)
+        if self.hist is None:
+            return
+        from PySide6.QtGui import QPolygonF
+        from PySide6.QtCore import QPointF
+        n = self.hist.shape[1]
+        peak = max(float(np.percentile(self.hist[:, 1:-1], 99.5)), 1.0)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        for c, col in enumerate(("#B4141E", "#1E9632", "#2846C8")):
+            pts = [QPointF(1, h - 1)]
+            for i in range(n):
+                v = min(self.hist[c, i] / peak, 1.0)
+                pts.append(QPointF(1 + (w - 2) * i / (n - 1), h - 1 - v * (h - 6)))
+            pts.append(QPointF(w - 1, h - 1))
+            p.setBrush(QColor(col))
+            p.drawPolygon(QPolygonF(pts))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        for on, x0 in ((self.clip_lo > 0.002, 3), (self.clip_hi > 0.002, w - 13)):
+            p.setBrush(QColor(accent()) if on else QColor("#3A3A3A"))
+            tri = [QPointF(x0, 3), QPointF(x0 + 10, 3), QPointF(x0 + (0 if x0 < 10 else 10), 13)]
+            p.drawPolygon(QPolygonF(tri))
+
+
+def panel():
+    f = QFrame()
+    f.setObjectName("panel")
+    return f
+
+
+def button(text, slot=None, name=None):
+    b = QPushButton(text)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # keys go to shortcuts, not buttons
+    if name:
+        b.setObjectName(name)
+    if slot:
+        b.clicked.connect(slot)
+    return b
+
+
+# --------------------------------------------------------------------------
+# Main window
+# --------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    STEPS = {  # attr: (step, min, max)
+        "contrast": (0.05, 0.40, 2.50),
+        "density": (0.05, 0.40, 1.60),
+        "saturation": (0.05, 0.00, 2.00),
+        "tone": (0.05, -1.00, 1.00),
+        "c": (0.01, 0.50, 2.00),
+        "m": (0.01, 0.50, 2.00),
+        "y": (0.01, 0.50, 2.00),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.settings = QSettings(ORG_NAME, APP_NAME)
+        self.frames: list[Frame] = []
+        self.cur = -1
+        self.loaders: list[Loader] = []
+        self.exporter: Exporter | None = None
+        self.crop_mode = False
+        self.undo_stack: list = []
+        self.redo_stack: list = []
+        self._undo_key = None
+        self._undo_time = 0.0
+        self.clipboard = None
+        self._dirty = set()
+        self._tile_timer = QTimer(self, singleShot=True, interval=120)
+        self._tile_timer.timeout.connect(self._request_tile)
+        self._tile_req = 0
+        self._tile_workers = []
+        self._full = None                 # (frame, array, scale) for zooming the current frame
+        self._full_loader = None
+        self._save_timer = QTimer(self, singleShot=True, interval=800)
+        self._save_timer.timeout.connect(self.save_edits)
+        self.lens = {}                      # "HxW" -> learned falloff coef
+        self.settings.beginGroup("lens")
+        for k in self.settings.childKeys():
+            try:
+                self.lens[k] = np.array(json.loads(self.settings.value(k)), np.float32).reshape(3, 3)
+            except (TypeError, ValueError):
+                pass
+        self.settings.endGroup()
+
+        self._render_timer = QTimer(self, singleShot=True, interval=10)
+        self._render_timer.timeout.connect(self._refresh_now)
+        self._thumb_timer = QTimer(self, singleShot=True, interval=250)
+        self._thumb_timer.timeout.connect(lambda: self._update_thumb(self.current()))
+
+        self.setWindowTitle(f"{ORG_NAME} — {APP_NAME}")
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self._update_controls()
+        self.resize(1440, 960)
+        if not self.settings.value("rightpane", True, type=bool):
+            self.toggle_pane("right")
+        self._thumbs_toggled(self.cb_thumbs.isChecked())
+        self.status("Press H for keyboard shortcuts", 0)
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("root")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # RPI bar
+        bar = QFrame()
+        bar.setObjectName("brandbar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(18, 0, 18, 0)
+        t1 = QLabel("RPI PHOTO CLUB")
+        t1.setObjectName("brand")
+        t2 = QLabel("NEGATIVE CONVERTER")
+        t2.setObjectName("brandsub")
+        bl.addWidget(t1)
+        bl.addSpacing(14)
+        bl.addWidget(t2)
+        bl.addStretch(1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("brandsub")
+        bl.addWidget(self.count_label)
+        bl.addSpacing(18)
+        self.theme_btn = button("THEME", self.show_theme_menu, "brandbtn")
+        bl.addWidget(self.theme_btn)
+        bl.addSpacing(8)
+        about = button("ABOUT", self.show_about, "brandbtn")
+        bl.addWidget(about)
+        outer.addWidget(bar)
+
+        # film-type tabs
+        strip = QFrame()
+        strip.setObjectName("tabstrip")
+        tl = QHBoxLayout(strip)
+        tl.setContentsMargins(12, 0, 18, 0)
+        tl.setSpacing(0)
+        self.tabs = QTabBar()
+        self.tabs.setObjectName("modetabs")
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        self.tabs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for _, label in MODES:
+            self.tabs.addTab(label.replace("&", "&&"))
+        self.default_mode = self.settings.value("mode", "color")
+        if self.default_mode not in MODE_NAMES:
+            self.default_mode = "color"
+        self.tabs.setCurrentIndex([m for m, _ in MODES].index(self.default_mode))
+        self.tabs.currentChanged.connect(self._tab_changed)
+        tl.addWidget(self.tabs)
+        tl.addStretch(1)
+        self.mode_hint = QLabel("")
+        self.mode_hint.setObjectName("muted")
+        tl.addWidget(self.mode_hint)
+        outer.addWidget(strip)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(12, 12, 12, 12)
+        body.setSpacing(12)
+        outer.addLayout(body, 1)
+
+        # thumbnails
+        self.thumbs = QListWidget()
+        self.thumbs.setViewMode(QListView.ViewMode.IconMode)
+        self.thumbs.setIconSize(QSize(160, 160))
+        self.thumbs.setGridSize(QSize(180, 184))
+        self.thumbs.setMovement(QListView.Movement.Static)
+        self.thumbs.setResizeMode(QListView.ResizeMode.Adjust)
+        self.thumbs.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.thumbs.setFixedWidth(392)
+        self.thumbs.setUniformItemSizes(True)
+        self.thumbs.currentRowChanged.connect(self.select)
+        body.addWidget(self.thumbs)
+        self.collapse_l = button("‹", lambda: self.toggle_pane("left"), "collapser")
+        self.collapse_l.setToolTip("Hide / show thumbnails (F7, Tab for both)")
+        body.addWidget(self.collapse_l)
+
+        # center
+        center = QVBoxLayout()
+        center.setSpacing(8)
+        trow = QHBoxLayout()
+        self.title = QLabel("No images")
+        self.title.setObjectName("title")
+        self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        trow.addWidget(self.title, 1)
+        self.hist = HistogramWidget()
+        self.hist.clicked.connect(self.toggle_clipping)
+        trow.addWidget(self.hist)
+        center.addLayout(trow)
+        self.clip_view = False
+        self.view = ImageView()
+        self.view.healAdd.connect(self._heal_add)
+        self.view.healRemove.connect(self._heal_remove)
+        self.view.viewChanged.connect(lambda: self._tile_timer.start())
+        center.addWidget(self.view, 1)
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        self.aspect = QComboBox()
+        for label, r in [("Free", None), ("3:2", 1.5), ("4:3", 4 / 3), ("5:4", 1.25),
+                         ("7:6", 7 / 6), ("1:1", 1.0), ("16:9", 16 / 9), ("XPan", 65 / 24)]:
+            self.aspect.addItem(label, r)
+        self.aspect.currentIndexChanged.connect(self._aspect_changed)
+        self.aspect.setVisible(False)
+        self.aspect.setFixedWidth(110)
+        crow.addWidget(self.aspect)
+        self.crop_btn = button("Edit Crop", self.toggle_crop)
+        crow.addWidget(self.crop_btn, 1)
+        self.crop_cancel = button("Cancel", self.cancel_crop)
+        self.crop_cancel.setVisible(False)
+        self.crop_cancel.setFixedWidth(110)
+        crow.addWidget(self.crop_cancel)
+        center.addLayout(crow)
+        body.addLayout(center, 1)
+
+        # right controls
+        side = QVBoxLayout()
+        side.setSpacing(10)
+        sidew = QWidget()
+        sidew.setObjectName("root")
+        sidew.setLayout(side)
+        side.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidget(sidew)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(372)
+        sidew.setFixedWidth(360)
+        rcol = QVBoxLayout()            # adjustments scroll; navigation/export stay pinned
+        rcol.setSpacing(10)
+        rcol.setContentsMargins(0, 0, 0, 0)
+        rcol.addWidget(scroll, 1)
+        self.collapse_r = button("›", lambda: self.toggle_pane("right"), "collapser")
+        self.collapse_r.setToolTip("Hide / show controls (F8, Tab for both)")
+        body.addWidget(self.collapse_r)
+        self.right_pane = QWidget()
+        self.right_pane.setObjectName("root")
+        self.right_pane.setLayout(rcol)
+        body.addWidget(self.right_pane)
+
+        p1 = panel(); g = QGridLayout(p1); g.setContentsMargins(14, 10, 14, 10); g.setSpacing(8)
+        g.addWidget(button("Add Images", self.add_dialog), 0, 0)
+        g.addWidget(button("Clear Images", self.clear), 0, 1)
+        self.skip_btn = button("Skip Image", self.toggle_skip)
+        g.addWidget(self.skip_btn, 1, 0)
+        g.addWidget(button("Reset Settings", self.reset_settings), 1, 1)
+        g.addWidget(button("Copy Settings", self.copy_settings), 2, 0)
+        self.paste_btn = button("Paste Settings", self.paste_settings)
+        g.addWidget(self.paste_btn, 2, 1)
+        side.addWidget(p1)
+
+        p2 = panel(); v2 = QVBoxLayout(p2); v2.setContentsMargins(14, 12, 14, 12); v2.setSpacing(10)
+        h = QHBoxLayout()
+        h.addWidget(button("L", lambda: self.rotate(1), "square"))
+        h.addStretch(1)
+        h.addWidget(button("Mirror", self.mirror))
+        h.addStretch(1)
+        h.addWidget(button("R", lambda: self.rotate(-1), "square"))
+        v2.addLayout(h)
+        h = QHBoxLayout()
+        lab = QLabel("Straighten")
+        lab.setObjectName("muted")
+        h.addWidget(lab)
+        h.addStretch(1)
+        b = button("–", lambda: self.step_angle(-0.1), "small")
+        b.setAutoRepeat(True)
+        h.addWidget(b)
+        self.angle_label = QLabel("0.0°")
+        self.angle_label.setFixedWidth(52)
+        self.angle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h.addWidget(self.angle_label)
+        b = button("+", lambda: self.step_angle(+0.1), "small")
+        b.setAutoRepeat(True)
+        h.addWidget(b)
+        h.addSpacing(8)
+        h.addWidget(button("Auto", self.auto_straighten))
+        v2.addLayout(h)
+        side.addWidget(p2)
+
+        self.value_labels = {}
+        p3 = panel(); g = QGridLayout(p3); g.setContentsMargins(14, 10, 14, 10); g.setVerticalSpacing(6)
+        self.stepper_widgets = {}
+        for col, (attr, name) in enumerate([("contrast", "Contrast"), ("density", "Density"),
+                                            ("saturation", "Saturation")]):
+            self._stepper(g, col, attr, name)
+        self._stepper(g, 2, "tone", "Tone")          # B&W only, shares Saturation's spot
+        bp, bm = self.stepper_widgets["tone"][1], self.stepper_widgets["tone"][3]
+        bp.setToolTip("Warmer (sepia)")
+        bm.setToolTip("Cooler (selenium)")
+        lab = QLabel("Look")
+        lab.setObjectName("muted")
+        g.addWidget(lab, 4, 0, Qt.AlignmentFlag.AlignCenter)
+        self.look = QComboBox()
+        for k, name in LOOK_NAMES:
+            self.look.addItem(name, k)
+        self.look.setToolTip("Print curve. Standard ≈ lab scan / Negative Lab Pro, Frontier = punchier, "
+                             "Soft = flatter with lifted blacks (L cycles)")
+        self.look.currentIndexChanged.connect(self._look_changed)
+        g.addWidget(self.look, 4, 1, 1, 2)
+        side.addWidget(p3)
+
+        p4 = panel(); g = QGridLayout(p4); g.setContentsMargins(14, 10, 14, 10); g.setVerticalSpacing(6)
+        cmy = [("c", "C", "#29ABE2", "#E8251F", "#000"), ("m", "M", "#ED1E79", "#139A3B", "#fff"),
+               ("y", "Y", "#FFF200", "#1A3FF0", "#000")]
+        for col, (attr, name, plus, minus, ptext) in enumerate(cmy):
+            self._stepper(g, col, attr, name, plus, minus, ptext)
+        g.addWidget(button("Auto WB", self.auto_wb), 4, 0)
+        g.addWidget(button("Recalc", self.recalc), 4, 1)
+        g.addWidget(button("Reset WB", self.reset_wb), 4, 2)
+        self.cmy_panel = p4
+        side.addWidget(p4)
+
+        p5 = panel(); g = QGridLayout(p5); g.setContentsMargins(14, 10, 14, 10); g.setSpacing(8)
+        self.cb_autocrop = QCheckBox("Auto Crop")
+        self.cb_autocrop.setChecked(self.settings.value("autocrop", True, type=bool))
+        self.cb_autocrop.toggled.connect(self._autocrop_toggled)
+        self.cb_thumbs = QCheckBox("Show Thumbnails")
+        self.cb_thumbs.setChecked(self.settings.value("thumbs", True, type=bool))
+        self.cb_thumbs.toggled.connect(self._thumbs_toggled)
+        self.thumbs.setVisible(self.cb_thumbs.isChecked())
+        self.cb_lens = QCheckBox("Fix Lens Falloff")
+        self.cb_lens.setChecked(self.settings.value("lensfix", True, type=bool))
+        self.cb_lens.setToolTip("Removes the bright, tinted corners caused by the scanning lens's "
+                                "vignetting. Learned from your own frames.")
+        self.cb_lens.toggled.connect(self._lens_toggled)
+        self.cb_autoexp = QCheckBox("Auto Exposure")
+        self.cb_autoexp.setChecked(self.settings.value("autoexp", True, type=bool))
+        self.cb_autoexp.setToolTip("Brings thin, under-exposed negatives (flash shots) up to a "
+                                   "normal brightness. Density still adjusts from there.")
+        self.cb_autoexp.toggled.connect(self._autoexp_toggled)
+        globals()["AUTO_EXPOSURE"] = self.cb_autoexp.isChecked()
+        g.addWidget(self.cb_autocrop, 0, 0); g.addWidget(self.cb_lens, 0, 1)
+        g.addWidget(self.cb_autoexp, 1, 0); g.addWidget(self.cb_thumbs, 1, 1)
+        h = QHBoxLayout()
+        lab = QLabel("Dust")
+        lab.setObjectName("muted")
+        h.addWidget(lab)
+        self.dust = QComboBox()
+        for k, name in DUST_LEVELS:
+            self.dust.addItem(name, k)
+        self.dust.setToolTip("Automatic dust removal. Low = only opaque specks; higher levels catch "
+                             "more but can take out small highlights. Off by default.")
+        self.dust.currentIndexChanged.connect(self._dust_changed)
+        h.addWidget(self.dust, 1)
+        h.addSpacing(8)
+        self.heal_btn = button("Spot Heal", self.toggle_heal)
+        self.heal_btn.setCheckable(True)
+        self.heal_btn.setToolTip("Click dust to remove it, scroll to size the brush, "
+                                 "right-click (or Alt-click) a spot to undo it (P)")
+        h.addWidget(self.heal_btn, 1)
+        g.addLayout(h, 2, 0, 1, 2)
+        side.addWidget(p5)
+
+        side.addStretch(1)
+
+        p6 = panel(); g = QGridLayout(p6); g.setContentsMargins(14, 12, 14, 12); g.setSpacing(10)
+        p6.setFixedWidth(360)
+        self.prev_btn = button("Previous Image", self.prev)
+        self.next_btn = button("Next Image", self.next)
+        g.addWidget(self.prev_btn, 0, 0); g.addWidget(self.next_btn, 0, 1)
+        g.addWidget(button("Export Selection", self.export_selection), 1, 0)
+        g.addWidget(button("Export All", self.export_all), 1, 1)
+        rcol.addWidget(p6)
+
+        self.setCentralWidget(root)
+        self.statusBar().setSizeGripEnabled(False)
+
+        self._install_keys()
+
+    KEYS = [  # (keys, description) -- shown in the H / F1 cheat-sheet
+        ("C  /  Shift+C", "More / less cyan"),
+        ("M  /  Shift+M", "More / less magenta"),
+        ("Y  /  Shift+Y", "More / less yellow"),
+        ("Q  /  A", "Contrast + / –"),
+        ("W  /  S", "Density + / –"),
+        ("E  /  D", "Saturation + / –  (Tone in Black & white)"),
+        ("[  /  ]", "Rotate left / right"),
+        ("F", "Flip (mirror)"),
+        (",  /  .", "Straighten – / + 0.1°"),
+        ("Return", "Edit crop / apply crop"),
+        ("Esc", "Cancel crop"),
+        ("B", "Auto WB"),
+        ("L", "Cycle Look (Standard / Frontier / Soft)"),
+        ("P", "Spot Heal (click dust · scroll = size · right-click = undo)"),
+        ("J", "Show clipping (red = highlights, blue = shadows)"),
+        ("Click / double / triple", "Zoom 3× / 10× / 16× (click again to fit, drag to pan)"),
+        ("Z  /  0", "Cycle zoom / fit"),
+        ("Tab  ·  F7  ·  F8", "Hide panels: both · thumbnails · controls"),
+        ("N", "Recalc"),
+        ("X", "Skip / unskip image"),
+        ("1  /  2  /  3", "Color negative / Black & white / Slide"),
+        ("Ctrl+Shift+C  /  Ctrl+Shift+V", "Copy / paste settings"),
+        ("Ctrl+Z  /  Ctrl+Shift+Z", "Undo / redo"),
+        ("Ctrl+A", "Select all thumbnails"),
+        ("Space  /  Shift+Space", "Next / previous image"),
+        ("Page Down  /  Page Up", "Next / previous image"),
+        ("Ctrl+O", "Add images"),
+        ("Ctrl+E  /  Ctrl+Shift+E", "Export selection / export all"),
+        ("H  or  F1", "This list"),
+        ("I", "About"),
+    ]
+
+    def _install_keys(self):
+        def key(seq, fn, repeat=False):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setAutoRepeat(repeat)
+            sc.activated.connect(fn)
+
+        def stepper(attr, sign):
+            return lambda: self.step(attr, sign * self.STEPS[attr][0])
+
+        # colour: letter = more of that colour, Shift+letter = less
+        for letter, attr in (("C", "c"), ("M", "m"), ("Y", "y")):
+            key(letter, stepper(attr, +1), True)
+            key(f"Shift+{letter}", stepper(attr, -1), True)
+        for up, down, attr in (("Q", "A", "contrast"), ("W", "S", "density"),
+                               ("E", "D", "saturation")):
+            key(up, stepper(attr, +1), True)
+            key(down, stepper(attr, -1), True)
+        key("[", lambda: self.rotate(1))
+        key("]", lambda: self.rotate(-1))
+        key("F", self.mirror)
+        key(Qt.Key.Key_Return, self.toggle_crop)
+        key(Qt.Key.Key_Enter, self.toggle_crop)
+        key(Qt.Key.Key_Escape, lambda: (self.crop_mode and self.cancel_crop()) or
+            (self.view.heal_mode and self.toggle_heal(False)) or
+            (self.view.zoom > 1.0 and self.zoom_fit()))
+        key("B", self.auto_wb)
+        key("N", self.recalc)
+        key("X", self.toggle_skip)
+        key(Qt.Key.Key_Space, self.next)
+        key("Shift+Space", self.prev)
+        key(Qt.Key.Key_PageDown, self.next)
+        key(Qt.Key.Key_PageUp, self.prev)
+        key(QKeySequence.StandardKey.Open, self.add_dialog)
+        key("Ctrl+E", self.export_selection)
+        key("Ctrl+Shift+E", self.export_all)
+        key("H", self.show_keys)
+        for i in range(3):
+            key(str(i + 1), lambda i=i: self.set_mode_key(i))
+        key("Ctrl+Shift+C", self.copy_settings)
+        key("Ctrl+Shift+V", self.paste_settings)
+        key(QKeySequence.StandardKey.Undo, self.undo)
+        key("Ctrl+Shift+Z", self.redo)
+        key(QKeySequence.StandardKey.SelectAll, self.select_all)
+        key(Qt.Key.Key_F1, self.show_keys)
+        key("I", self.show_about)
+        key(",", lambda: self.step_angle(-0.1), True)
+        key(".", lambda: self.step_angle(+0.1), True)
+        key("L", self.cycle_look)
+        key("P", self.toggle_heal)
+        key("J", self.toggle_clipping)
+        key("Z", self.cycle_zoom)
+        key("0", self.zoom_fit)
+        key(Qt.Key.Key_Tab, lambda: self.toggle_pane("both"))
+        key(Qt.Key.Key_F7, lambda: self.toggle_pane("left"))
+        key(Qt.Key.Key_F8, lambda: self.toggle_pane("right"))
+
+    def show_about(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(f"About {APP_NAME}")
+        box.setIconPixmap(QApplication.windowIcon().pixmap(72, 72))
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(
+            f"<div style='font-size:18px;font-weight:bold'>{APP_NAME}</div>"
+            f"<div style='color:{MUTED}'>Version {APP_VERSION}</div><br>"
+            f"Made for the <b>RPI Photo Club</b><br><br>"
+            f"<table cellspacing=0 cellpadding=2>"
+            f"<tr><td style='color:{MUTED};padding-right:12px'>Design &amp; code</td>"
+            f"<td style='white-space:nowrap'><b>Andrew Dieu</b>, ECSE&nbsp;'29</td></tr>"
+            f"<tr><td style='color:{MUTED};padding-right:12px'>A little help</td>"
+            f"<td style='white-space:nowrap'><b>Claude</b> by Anthropic</td></tr></table>"
+            f"<p style='margin-top:10px;color:{MUTED}'>Inspired by Filmomat SmartConvert and the Fuji&nbsp;Frontier.<br>"
+            f"Built with Qt for Python, LibRaw/rawpy, NumPy, tifffile and Pillow.<br>"
+            f"MIT License.</p>")
+        whats_new = box.addButton("What's New", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is whats_new:
+            self.show_changelog()
+
+    def show_changelog(self):
+        here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        try:
+            with open(os.path.join(here, "CHANGELOG.md"), encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            text = "# Changelog\n\nThe changelog file wasn't found next to the app."
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"What's New — {APP_NAME} {APP_VERSION}")
+        dlg.resize(680, 720)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 18, 18, 18)
+        view = QTextBrowser()
+        view.setObjectName("changelog")
+        view.setOpenExternalLinks(True)
+        view.setMarkdown(text)
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        ok = button("Close", dlg.accept, "primary")
+        ok.setFixedWidth(110)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        dlg.exec()
+
+    def show_keys(self):
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        rows = "".join(
+            f"<tr><td style='padding:3px 18px 3px 0;color:{accent()};font-weight:bold'>"
+            f"{k.replace('Ctrl', mod)}</td><td style='padding:3px 0'>{d}</td></tr>"
+            for k, d in self.KEYS)
+        box = QMessageBox(self)
+        box.setWindowTitle("Keyboard shortcuts")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(f"<table>{rows}</table>")
+        box.exec()
+
+    def _stepper(self, g, col, attr, name, plus_color=None, minus_color=None, plus_text="#000"):
+        lab = QLabel(name)
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        g.addWidget(lab, 0, col)
+        step = self.STEPS[attr][0]
+        bp = button("+", lambda: self.step(attr, +step), "step")
+        bm = button("–", lambda: self.step(attr, -step), "step")
+        for b in (bp, bm):
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(350)
+            b.setAutoRepeatInterval(60)
+        if plus_color:
+            bp.setStyleSheet(f"QPushButton#step{{background:{plus_color};color:{plus_text};"
+                             f"border-color:{plus_color};}} QPushButton#step:hover{{border-color:#fff;}}")
+            bm.setStyleSheet(f"QPushButton#step{{background:{minus_color};color:#fff;"
+                             f"border-color:{minus_color};}} QPushButton#step:hover{{border-color:#fff;}}")
+        val = QLabel("1.00")
+        val.setObjectName("value")
+        val.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.value_labels[attr] = val
+        self.stepper_widgets[attr] = [lab, bp, val, bm]
+        g.addWidget(bp, 1, col, Qt.AlignmentFlag.AlignCenter)
+        g.addWidget(val, 2, col)
+        g.addWidget(bm, 3, col, Qt.AlignmentFlag.AlignCenter)
+
+    # ---------- helpers ----------
+    def current(self) -> Frame | None:
+        if 0 <= self.cur < len(self.frames):
+            return self.frames[self.cur]
+        return None
+
+    def status(self, msg, ms=5000):
+        self.statusBar().showMessage(msg, ms)
+
+    def schedule_refresh(self):
+        self._render_timer.start()
+
+    def _refresh_now(self):
+        f = self.current()
+        self._update_controls()
+        if f is None:
+            self.view.set_pixmap(None)
+            return
+        if f.error:
+            self.view.message = f"Couldn't open {f.name}\n{f.error}"
+            self.view.set_pixmap(None)
+            return
+        if not f.ready:
+            self.view.message = f"Loading {f.name}…"
+            self.view.set_pixmap(None)
+            return
+        p = f.params
+        work = work_image(f, crop=not self.crop_mode)
+        out = render_u8(work, f.levels, p)
+        # histogram + clipping
+        sm = out[::2, ::2].reshape(-1, 3)
+        hist = np.stack([np.bincount(sm[:, c] >> 2, minlength=64) for c in range(3)]).astype(np.float32)
+        lo_mask = out.max(axis=2) <= 2          # crushed to black (no detail left)
+        hi_mask = out.max(axis=2) >= 254        # a channel blown out
+        self.hist.set_data(hist, float(lo_mask.mean()), float(hi_mask.mean()))
+        if self.clip_view:
+            out = out.copy()
+            out[hi_mask] = (255, 40, 40)
+            out[lo_mask] = (40, 90, 255)
+        self.view.set_pixmap(QPixmap.fromImage(to_qimage(out)))
+        if self.view.heal_mode:
+            self._update_heal_overlay(f)
+        if self.view.zoom > 1.0:
+            self.view.hires = None
+            self._tile_timer.start()
+        self._thumb_timer.start()
+
+    def _update_controls(self):
+        f = self.current()
+        n = len(self.frames)
+        if f:
+            t = f"Image {self.cur + 1} of {n}: {f.name}"
+            if f.skip:
+                t += "   —   SKIPPED"
+            if f.locked:
+                t += f"   ·   colour locked to {f.locked}"
+            self.title.setText(t)
+        else:
+            self.title.setText("No images")
+        self.count_label.setText(f"{n} IMAGE{'S' if n != 1 else ''}" if n else "")
+        self.prev_btn.setEnabled(self.cur > 0)
+        self.next_btn.setEnabled(0 <= self.cur < n - 1)
+        p = f.params if f else Params()
+        for attr, lab in self.value_labels.items():
+            v = getattr(p, attr)
+            lab.setText(f"{v:+.2f}" if attr == "tone" and v else f"{v:.2f}")
+        mode = p.mode if f else self.default_mode
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex([m for m, _ in MODES].index(mode))
+        self.tabs.blockSignals(False)
+        self._apply_mode_ui(mode)
+        self.paste_btn.setEnabled(self.clipboard is not None)
+        self.skip_btn.setText("Unskip Image" if f and f.skip else "Skip Image")
+        self.angle_label.setText(f"{p.angle:+.1f}°" if p.angle else "0.0°")
+        for combo, val in ((self.look, p.look), (self.dust, p.dust)):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(0, combo.findData(val)))
+            combo.blockSignals(False)
+
+    def _make_thumb(self, f: Frame) -> QIcon:
+        size = 160
+        pm = QPixmap(size, size)
+        pm.fill(QColor(BG))
+        painter = QPainter(pm)
+        if f.thumb_src is not None and f.levels is not None:
+            p = f.params
+            img = work_image(f, src=f.thumb_src, heal_spots=False)
+            q = to_qimage(render_u8(img, f.levels, p)).scaled(
+                size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            painter.drawImage((size - q.width()) // 2, (size - q.height()) // 2, q)
+            if f.skip:
+                font = QFont()
+                font.setFamilies(FONT_STACK)
+                font.setBold(True)
+                font.setPixelSize(44)
+                painter.setFont(font)
+                painter.setPen(QColor(accent()))
+                painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "SKIP")
+        else:
+            painter.setPen(QColor(accent()) if f.error else QColor(MUTED))
+            painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter,
+                             "ERROR" if f.error else "Loading…")
+        painter.end()
+        icon = QIcon()
+        for mode in (QIcon.Mode.Normal, QIcon.Mode.Selected, QIcon.Mode.Active):
+            icon.addPixmap(pm, mode)       # no blue "selected" tint
+        return icon
+
+    def _update_thumb(self, f: Frame | None):
+        if f is None or f not in self.frames:
+            return
+        item = self.thumbs.item(self.frames.index(f))
+        if item:
+            item.setIcon(self._make_thumb(f))
+
+    # ---------- files ----------
+    def add_dialog(self):
+        start = self.settings.value("lastdir", os.path.expanduser("~"))
+        exts = " ".join(f"*{e} *{e.upper()}" for e in sorted(ALL_EXTS))
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add negative scans", start,
+                                                f"Scans ({exts});;All files (*)")
+        if paths:
+            self.settings.setValue("lastdir", os.path.dirname(paths[0]))
+            self.add_files(paths)
+
+    def add_files(self, paths):
+        new = []
+        for p in paths:
+            if os.path.isdir(p):
+                for n in sorted(os.listdir(p)):
+                    if os.path.splitext(n)[1].lower() in ALL_EXTS and not n.startswith("."):
+                        new.append(Frame(os.path.join(p, n)))
+            elif os.path.splitext(p)[1].lower() in ALL_EXTS:
+                new.append(Frame(p))
+        if not new:
+            self.status("No supported image files found")
+            return
+        for f in new:
+            self.frames.append(f)
+            item = QListWidgetItem(self._make_thumb(f), "")
+            item.setToolTip(f.name)
+            item.setSizeHint(QSize(176, 180))
+            self.thumbs.addItem(item)
+        loader = Loader(new, self.cb_autocrop.isChecked(), self.default_mode,
+                        dict(self.lens) if self.cb_lens.isChecked() else {})
+        loader.loaded.connect(self._on_loaded)
+        loader.finished.connect(lambda l=loader: self.loaders.remove(l) if l in self.loaders else None)
+        loader.finished.connect(self._learn_lens)
+        self.loaders.append(loader)
+        loader.start()
+        if self.cur < 0:
+            self.thumbs.setCurrentRow(len(self.frames) - len(new))
+        self._update_controls()
+        self.status(f"Loading {len(new)} image{'s' if len(new) != 1 else ''}…")
+
+    def _on_loaded(self, f: Frame, err):
+        if f not in self.frames:
+            return
+        if err:
+            f.error = err
+            self.status(f"{f.name}: {err}", 10000)
+        self._update_thumb(f)
+        if f is self.current():
+            self.schedule_refresh()
+        if all(x.ready or x.error for x in self.frames):
+            self.status("All images loaded")
+
+    def clear(self):
+        self.save_edits()
+        if self.crop_mode:
+            self.cancel_crop()
+        self.frames = []
+        self.cur = -1
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.clipboard = None
+        self.thumbs.clear()
+        self.view.message = "Add images or drop RAW files here"
+        self.schedule_refresh()
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.add_files([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+    # ---------- navigation ----------
+    def select(self, row):
+        if self.crop_mode:
+            self.cancel_crop()
+        if self.view.heal_mode:
+            self.view.spots_px = []
+        self.view.reset_zoom()
+        if self._full and (row < 0 or row >= len(self.frames) or self._full[0] is not self.frames[row]):
+            self._full = None             # only keep one full-size scan in memory
+        self.cur = row
+        self.schedule_refresh()
+
+    def prev(self):
+        if self.cur > 0:
+            self.thumbs.setCurrentRow(self.cur - 1)
+
+    def next(self):
+        if self.cur < len(self.frames) - 1:
+            self.thumbs.setCurrentRow(self.cur + 1)
+
+    # ---------- adjustments ----------
+    def _ready_frame(self):
+        f = self.current()
+        return f if f and f.ready else None
+
+    def step(self, attr, delta):
+        f = self._ready_frame()
+        if not f:
+            return
+        if f.params.mode == "bw":
+            if attr == "saturation":
+                attr, delta = "tone", math.copysign(self.STEPS["tone"][0], delta)
+            elif attr in ("c", "m", "y"):
+                self.status("C/M/Y don't apply to black & white — use Tone (E / D)")
+                return
+        elif attr == "tone":
+            return
+        self._push_undo([f], key=(id(f), attr))
+        _, lo, hi = self.STEPS[attr]
+        v = round(getattr(f.params, attr) + delta, 2)
+        setattr(f.params, attr, min(max(v, lo), hi))
+        self.schedule_refresh()
+
+    def rotate(self, k):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f])
+        f.params.rot = (f.params.rot + k) % 4
+        f.params.crop = rot_rect(f.params.crop, k)
+        if self.crop_mode:
+            self.view.crop = rot_rect(self.view.crop, k)
+        self.schedule_refresh()
+
+    def mirror(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f])
+        f.params.mirror = not f.params.mirror
+        f.params.rot = (-f.params.rot) % 4
+        f.params.crop = mirror_rect(f.params.crop)
+        if self.crop_mode:
+            self.view.crop = mirror_rect(self.view.crop)
+        self.schedule_refresh()
+
+    def auto_wb(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        p = f.params
+        if p.mode == "bw":
+            return
+        self._push_undo([f])
+        img = work_image(f, heal_spots=False)
+        p.c, p.m, p.y = auto_wb(img, f.levels, p)
+        f.auto_cmy = (p.c, p.m, p.y)
+        self.schedule_refresh()
+
+    def recalc(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f])
+        recalc(f)
+        self.status("Recalculated levels and white balance for the current crop")
+        self.schedule_refresh()
+
+    def reset_wb(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f])
+        f.params.c = f.params.m = f.params.y = 1.0
+        self.schedule_refresh()
+
+    def reset_settings(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f])
+        f.params = Params(mode=f.params.mode)
+        init_frame(f, self.cb_autocrop.isChecked())
+        self.schedule_refresh()
+
+    def toggle_skip(self):
+        f = self.current()
+        if not f:
+            return
+        self._push_undo([f])
+        f.skip = not f.skip
+        self._update_thumb(f)
+        self._update_controls()
+
+    def _autocrop_toggled(self, on):
+        self.settings.setValue("autocrop", on)
+        f = self._ready_frame()
+        if f and not self.crop_mode:
+            self._push_undo([f])
+            init_frame(f, on)
+            self.schedule_refresh()
+
+    # ---------- straighten / look / exposure / dust ----------
+    def step_angle(self, delta):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f], key=(id(f), "angle"))
+        f.params.angle = round(min(max(f.params.angle + delta, -10.0), 10.0), 2)
+        self._after_geometry(f)
+
+    def auto_straighten(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        p = f.params
+        src = f.raw_preview if f.raw_preview is not None else f.preview
+        a = auto_straighten_angle(orient(src, p.rot, p.mirror))
+        if a is None:
+            self.status("No clear film edge to straighten against — use – / + (or , and .)")
+            return
+        self._push_undo([f])
+        p.angle = a
+        self._after_geometry(f)
+        self.status(f"Straightened by {a:+.2f}°")
+
+    def _after_geometry(self, f):
+        """Straightening moves the frame edges: redo the crop (if Auto Crop is
+        on) and re-read levels from the new picture area."""
+        if self.cb_autocrop.isChecked() and not self.crop_mode:
+            init_frame(f, True)
+        else:
+            img = work_image(f, heal_spots=False)
+            f.levels = analyze(img, f.params.mode) if not f.locked else f.levels
+        self.schedule_refresh()
+
+    def _look_changed(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        self._push_undo([f])
+        f.params.look = self.look.currentData()
+        self.schedule_refresh()
+
+    def cycle_look(self):
+        self.look.setCurrentIndex((self.look.currentIndex() + 1) % self.look.count())
+
+    def _autoexp_toggled(self, on):
+        self.settings.setValue("autoexp", on)
+        globals()["AUTO_EXPOSURE"] = on
+        for f in self.frames:
+            if f.ready and not f.locked:
+                f.levels = replace(f.levels, gain=auto_gain(work_image(f, heal_spots=False), f.levels, f.params))
+                self._dirty.add(f)
+                self._update_thumb(f)
+        self._save_timer.start()
+        self.schedule_refresh()
+
+    def _dust_changed(self):
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()})
+        frames = [self.frames[r] for r in rows if self.frames[r].ready] or \
+                 ([self.current()] if self._ready_frame() else [])
+        if not frames:
+            return
+        lvl = self.dust.currentData()
+        self._push_undo(frames)
+        for f in frames:
+            f.params.dust = lvl
+        n = len(frames)
+        found = len(active_spots(self.current())) - len(self.current().params.spots) if self.current() else 0
+        self.status(f"Dust removal {dict(DUST_LEVELS)[lvl]} on {n} image{'s' if n != 1 else ''}"
+                    + (f" — {found} specks on this frame" if lvl != "off" else ""), 6000)
+        self.schedule_refresh()
+
+    def toggle_heal(self, on=None):
+        if on is None or not isinstance(on, bool):
+            on = not self.view.heal_mode
+        if on and self.crop_mode:
+            self.cancel_crop()
+        self.view.heal_mode = on
+        self.heal_btn.setChecked(on)
+        self.view.setCursor(Qt.CursorShape.BlankCursor if on else Qt.CursorShape.ArrowCursor)
+        if on:
+            self.status("Spot Heal: click dust to remove · scroll to size the brush · "
+                        "right-click or Alt-click a spot to undo · P or Esc to finish", 0)
+        else:
+            self.status("Spot Heal off", 2000)
+        self.schedule_refresh()
+
+    def _work_geometry(self, f):
+        o = straighten(orient(f.preview, f.params.rot, f.params.mirror), f.params.angle)
+        x0, y0, _, _ = crop_box(o.shape, f.params.crop)
+        return f.preview.shape[:2], (x0, y0)
+
+    def _update_heal_overlay(self, f):
+        raw_hw, xy = self._work_geometry(f)
+        manual = [tuple(sp) for sp in f.params.spots]
+        pts = []
+        for u, v, rn in active_spots(f):
+            x, y, r = raw_to_work(u, v, rn, raw_hw, f.params, xy)
+            pts.append((x, y, max(r, 1.5), (u, v, rn) in manual))
+        self.view.spots_px = pts
+        self.view.update()
+
+    def _heal_add(self, x, y, r):
+        f = self._ready_frame()
+        if not f:
+            return
+        raw_hw, xy = self._work_geometry(f)
+        self._push_undo([f])
+        f.params.spots.append(list(work_to_raw(x, y, r, raw_hw, f.params, xy)))
+        self.schedule_refresh()
+
+    def _heal_remove(self, x, y):
+        f = self._ready_frame()
+        if not f or not f.params.spots:
+            return
+        raw_hw, xy = self._work_geometry(f)
+        best, bd = None, None
+        for i, (u, v, rn) in enumerate(f.params.spots):
+            sx, sy, sr = raw_to_work(u, v, rn, raw_hw, f.params, xy)
+            d = math.hypot(sx - x, sy - y)
+            if d <= max(sr * 1.5, 8) and (bd is None or d < bd):
+                best, bd = i, d
+        if best is None:
+            self.status("Right-click a hand-healed spot to remove it (auto dust: change the Dust level)")
+            return
+        self._push_undo([f])
+        del f.params.spots[best]
+        self.schedule_refresh()
+
+    def toggle_clipping(self):
+        self.clip_view = not self.clip_view
+        self.status("Clipping shown: red = highlights, blue = shadows (J to hide)" if self.clip_view
+                    else "Clipping hidden", 4000)
+        self.schedule_refresh()
+
+    # ---------- saving edits ----------
+    def save_edits(self):
+        failed = 0
+        for f in list(self._dirty):
+            if f in self.frames and f.ready and save_sidecar(f) is None:
+                failed += 1
+        self._dirty.clear()
+        if failed:
+            self.status(f"Couldn't save edits for {failed} image(s)", 8000)
+
+    def closeEvent(self, e):
+        self.save_edits()
+        super().closeEvent(e)
+
+    # ---------- lens falloff ----------
+    def _lens_for(self, f):
+        if not self.cb_lens.isChecked() or f.raw_preview is None:
+            return None
+        return self.lens.get(shape_key(f.raw_preview))
+
+    def _learn_lens(self):
+        """After a batch loads: (re)learn the falloff per scan size from every
+        loaded negative, remember it, and re-apply if it changed."""
+        groups = {}
+        for f in self.frames:
+            if f.env is not None and f.raw_preview is not None:
+                groups.setdefault(shape_key(f.raw_preview), []).append(f.env)
+        changed, used = [], 0
+        for key, envs in groups.items():
+            coef, n = learn_falloff(envs)
+            if coef is None or n < 2:
+                continue
+            old = self.lens.get(key)
+            self.lens[key] = coef
+            self.settings.setValue(f"lens/{key}", json.dumps(coef.tolist()))
+            if old is None or np.abs(falloff_at_corner(old) - falloff_at_corner(coef)).max() > 0.01:
+                changed.append(key)
+                used += n
+        if changed and self.cb_lens.isChecked():
+            self._apply_lens(changed)
+            self.status(f"Lens falloff corrected (learned from {used} frames)", 8000)
+
+    def _apply_lens(self, keys=None):
+        on = self.cb_lens.isChecked()
+        for f in self.frames:
+            if f.raw_preview is None or f.levels is None:
+                continue
+            key = shape_key(f.raw_preview)
+            if keys is not None and key not in keys:
+                continue
+            f.preview = lens_correct(f.raw_preview, self.lens.get(key) if on else None)
+            f.thumb_src = downscale(f.preview, THUMB_SRC_MAX)
+            if f.locked:
+                pass                          # keeps the locked frame's colour reading
+            elif f.touched:                   # keep the user's adjustments, refresh levels
+                p = f.params
+                img = work_image(f, heal_spots=False)
+                f.levels = analyze(img, p.mode)
+                f.levels.gain = auto_gain(img, f.levels, p)
+            else:
+                recalc(f)
+            self._update_thumb(f)
+        self.schedule_refresh()
+
+    def _lens_toggled(self, on):
+        self.settings.setValue("lensfix", on)
+        self._apply_lens()
+        if on and not self.lens:
+            self.status("Lens falloff will be learned once a few thin negatives are loaded", 8000)
+
+    # ---------- film type ----------
+    MODE_HINTS = {"color": "Auto WB balances each frame",
+                  "bw": "Tone: + warm   – cool",
+                  "slide": "No inversion · colours kept as shot"}
+
+    def _apply_mode_ui(self, mode):
+        bw = mode == "bw"
+        for w in self.stepper_widgets["saturation"]:
+            w.setVisible(not bw)
+        for w in self.stepper_widgets["tone"]:
+            w.setVisible(bw)
+        self.cmy_panel.setVisible(not bw)
+        self.mode_hint.setText(self.MODE_HINTS[mode])
+
+    def _tab_changed(self, idx):
+        mode = MODES[idx][0]
+        self.default_mode = mode
+        self.settings.setValue("mode", mode)
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()})
+        frames = [self.frames[r] for r in rows] or ([self.current()] if self.current() else [])
+        frames = [f for f in frames if f.ready and f.params.mode != mode]
+        if frames:
+            self._push_undo(frames)
+            for f in frames:
+                f.params.mode = mode
+                recalc(f)
+                self._update_thumb(f)
+        n = len(frames)
+        name = MODE_NAMES[mode]
+        msg = f"Set {n} image{'s' if n != 1 else ''} to {name}. " if n else ""
+        self.status(msg + f"New images open as {name}. (Select thumbnails to switch several.)", 8000)
+        self.schedule_refresh()
+
+    def set_mode_key(self, idx):
+        self.tabs.setCurrentIndex(idx)
+
+    # ---------- undo ----------
+    def _push_undo(self, frames, key=None):
+        now = time.monotonic()
+        if key is not None and key == self._undo_key and now - self._undo_time < 1.2:
+            self._undo_time = now          # held key / repeated clicks = one step
+            return
+        self._undo_key, self._undo_time = key, now
+        for f in frames:
+            f.touched = True
+            self._dirty.add(f)
+        self._save_timer.start()
+        self.undo_stack.append([snapshot(f) for f in frames])
+        del self.undo_stack[:-200]
+        self.redo_stack.clear()
+
+    def _swap(self, src, dst, verb):
+        if not src:
+            self.status(f"Nothing to {verb}")
+            return
+        group = src.pop()
+        frames = [snap[0] for snap in group if snap[0] in self.frames]
+        dst.append([snapshot(f) for f in frames])
+        for snap in group:
+            if snap[0] in self.frames:
+                restore(snap)
+                self._dirty.add(snap[0])
+                self._update_thumb(snap[0])
+        self._save_timer.start()
+        self._undo_key = None
+        self.status(f"{verb.capitalize()}: {len(frames)} image{'s' if len(frames) != 1 else ''}")
+        self.schedule_refresh()
+
+    def undo(self):
+        if self.crop_mode:
+            self.cancel_crop()
+        self._swap(self.undo_stack, self.redo_stack, "undo")
+
+    def redo(self):
+        self._swap(self.redo_stack, self.undo_stack, "redo")
+
+    # ---------- copy / paste ----------
+    def copy_settings(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        self.clipboard = dict(frame=f, name=f.name, params=copy_params(f.params),
+                              auto_cmy=f.auto_cmy, levels=f.levels)
+        self.status(f"Copied settings from {f.name} — select thumbnails and Paste "
+                    "(Ctrl/Cmd+Shift+V)", 8000)
+        self._update_controls()
+
+    def paste_settings(self):
+        clip = self.clipboard
+        if not clip or clip["frame"] not in self.frames:
+            self.status("Copy settings from a frame first (Ctrl/Cmd+Shift+C)")
+            return
+        src = clip["frame"]
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()})
+        selected = [self.frames[r] for r in rows if self.frames[r] is not src and self.frames[r].ready]
+        everyone = [f for f in self.frames if f is not src and f.ready]
+        if not everyone:
+            self.status("No other images to paste to")
+            return
+        dlg = PasteDialog(self, clip["name"], len(selected), len(everyone), self.settings)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        o = dlg.options()
+        targets = selected if (o["selected"] and selected) else everyone
+        self._push_undo(targets)
+        sp = clip["params"]
+        for t in targets:
+            p = t.params
+            changed = False
+            if o["rotation"] and (p.rot, p.mirror, p.angle) != (sp.rot, sp.mirror, sp.angle):
+                p.crop = reorient_crop(p.crop, p.rot, p.mirror, sp.rot, sp.mirror)
+                p.rot, p.mirror, p.angle = sp.rot, sp.mirror, sp.angle
+                changed = True
+            if o["crop"]:
+                p.crop = sp.crop
+                changed = True
+            if (o["film"] or o["lock"]) and p.mode != sp.mode:
+                p.mode = sp.mode
+                changed = True
+            if o["lock"]:
+                t.levels, t.auto_cmy, t.locked = clip["levels"], clip["auto_cmy"], clip["name"]
+                p.c, p.m, p.y = sp.c, sp.m, sp.y
+            else:
+                if changed:
+                    recalc(t)
+                if o["colour"] and p.mode != "bw":
+                    lo, hi = self.STEPS["c"][1:]
+                    p.c, p.m, p.y = (round(min(max(a + (b - c), lo), hi), 2)
+                                     for a, b, c in zip(t.auto_cmy, (sp.c, sp.m, sp.y), clip["auto_cmy"]))
+            if o["tone"]:
+                p.contrast, p.density = sp.contrast, sp.density
+                p.saturation, p.tone, p.look = sp.saturation, sp.tone, sp.look
+            if o.get("dust"):
+                p.dust = sp.dust
+            self._update_thumb(t)
+        n = len(targets)
+        self.status(f"Pasted settings from {clip['name']} to {n} image{'s' if n != 1 else ''}"
+                    " — Ctrl/Cmd+Z undoes", 8000)
+        self.schedule_refresh()
+
+    def select_all(self):
+        self.thumbs.selectAll()
+
+    def _thumbs_toggled(self, on):
+        self.settings.setValue("thumbs", on)
+        self.thumbs.setVisible(on)
+        self.collapse_l.setText("‹" if on else "›")
+
+    # ---------- panes / theme / zoom ----------
+    def toggle_pane(self, which):
+        if which == "left":
+            self.cb_thumbs.setChecked(not self.thumbs.isVisible())
+        elif which == "right":
+            on = not self.right_pane.isVisible()
+            self.right_pane.setVisible(on)
+            self.collapse_r.setText("›" if on else "‹")
+            self.settings.setValue("rightpane", on)
+        else:                                    # both: hide if either is showing
+            show = not (self.thumbs.isVisible() or self.right_pane.isVisible())
+            self.cb_thumbs.setChecked(show)
+            if self.right_pane.isVisible() != show:
+                self.toggle_pane("right")
+        QTimer.singleShot(0, lambda: self.view.viewChanged.emit())
+
+    def show_theme_menu(self):
+        menu = QMenu(self)
+        current = self.settings.value("theme", THEMES[0][0])
+        for name, acc, dark in THEMES:
+            pm = QPixmap(14, 14)
+            pm.fill(QColor(acc))
+            act = menu.addAction(QIcon(pm), name)
+            act.setCheckable(True)
+            act.setChecked(name == current)
+            act.triggered.connect(lambda _=False, n=name: self.apply_theme(n))
+        menu.exec(self.theme_btn.mapToGlobal(self.theme_btn.rect().bottomLeft()))
+
+    def apply_theme(self, name):
+        for n, acc, dark in THEMES:
+            if n == name:
+                globals()["ACCENT"] = acc
+                QApplication.instance().setStyleSheet(build_style(acc, dark).replace("__ARROW__", _arrow_image()))
+                self.settings.setValue("theme", name)
+                for f in self.frames:
+                    self._update_thumb(f)
+                self.hist.update()
+                self.schedule_refresh()
+                self.status(f"Theme: {name}", 3000)
+                return
+
+    def cycle_zoom(self):
+        levels = [1.0, 3.0, 10.0, 16.0]
+        z = self.view.zoom
+        nxt = next((lv for lv in levels if lv > z + 1e-6), 1.0)
+        self.view.zoom_to(nxt)
+
+    def zoom_fit(self):
+        self.view.zoom_to(1.0)
+
+    def _request_tile(self):
+        """Zoomed in: draw the visible area from the full-resolution scan."""
+        f = self._ready_frame()
+        if not f or self.view.zoom <= 1.0 or self.crop_mode:
+            return
+        if self._full is None or self._full[0] is not f:
+            if self._full_loader and self._full_loader.isRunning():
+                return
+            self.status("Loading full resolution for zoom…", 0)
+            ld = FullLoader(f)
+            ld.loaded.connect(self._full_loaded)
+            self._full_loader = ld
+            ld.start()
+            return
+        _, arr, scale = self._full
+        x0, y0, x1, y1 = self.view.visible_box()
+        mx, my = (x1 - x0) * 0.15, (y1 - y0) * 0.15          # a margin for small pans
+        box = (max(0.0, x0 - mx), max(0.0, y0 - my), min(1.0, x1 + mx), min(1.0, y1 + my))
+        r = self.view.image_rect()
+        dpr = self.view.devicePixelRatioF()
+        out_w = int((box[2] - box[0]) * r.width() * dpr) + 1
+        self._tile_req += 1
+        tw = TileWorker(self._tile_req, f, arr, scale, copy_params(f.params), f.levels,
+                        self._lens_for(f), active_spots(f), box, out_w)
+        tw.done.connect(self._tile_done)
+        tw.finished.connect(lambda t=tw: self._tile_workers.remove(t) if t in self._tile_workers else None)
+        self._tile_workers.append(tw)
+        tw.start()
+
+    def _full_loaded(self, f, arr, scale):
+        if arr is None:
+            self.status("Couldn't load the full-resolution scan for zoom", 6000)
+            return
+        if f is self.current():
+            self._full = (f, arr, scale)
+            self.status(f"Zoom: {self.view.zoom:g}× — click to fit, double/triple-click for 10× / 16×", 4000)
+            self._request_tile()
+
+    def _tile_done(self, req, f, qimg, box):
+        if req != self._tile_req or f is not self.current() or self.view.zoom <= 1.0 or qimg is None:
+            return
+        self.view.set_hires(QPixmap.fromImage(qimg), box)
+
+    # ---------- crop ----------
+    def toggle_crop(self):
+        f = self._ready_frame()
+        if not f:
+            return
+        if not self.crop_mode:
+            self.crop_mode = True
+            self.view.crop_mode = True
+            self.view.crop = f.params.crop
+            self.crop_btn.setText("Apply Crop")
+            self.aspect.setVisible(True)
+            self.crop_cancel.setVisible(True)
+            self.status("Drag to draw a crop, drag inside it to move. Return applies (and recalculates colour), Esc cancels.")
+        else:
+            self._push_undo([f])
+            f.params.crop = self.view.crop
+            self._end_crop()
+            recalc(f)
+        self.schedule_refresh()
+
+    def cancel_crop(self):
+        self._end_crop()
+        self.schedule_refresh()
+
+    def _end_crop(self):
+        self.crop_mode = False
+        self.view.crop_mode = False
+        self.crop_btn.setText("Edit Crop")
+        self.aspect.setVisible(False)
+        self.crop_cancel.setVisible(False)
+
+    def _aspect_changed(self):
+        self.view.ratio = self.aspect.currentData()
+        self.view.fit_ratio()
+
+    # ---------- export ----------
+    def export_selection(self):
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()}) or (
+            [self.cur] if self.cur >= 0 else [])
+        self._export([self.frames[r] for r in rows])
+
+    def export_all(self):
+        self._export([f for f in self.frames if not f.skip])
+
+    def _export(self, frames):
+        frames = [f for f in frames if f.ready]
+        if not frames:
+            self.status("Nothing ready to export")
+            return
+        if self.exporter and self.exporter.isRunning():
+            self.status("An export is already running")
+            return
+        dlg = ExportDialog(self, len(frames), os.path.dirname(frames[0].path), self.settings)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        d, opts, open_after = dlg.dest, dlg.options(), dlg.open_after.isChecked()
+        jobs = [(f.path, copy_params(f.params), f.levels, self._lens_for(f), active_spots(f))
+                for f in frames]
+        prog = QProgressDialog("Exporting…", "Cancel", 0, len(jobs), self)
+        prog.setWindowTitle("Export")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(0)
+        ex = Exporter(jobs, d, **opts)
+        ex.progress.connect(lambda i, name: (prog.setValue(i),
+                                             prog.setLabelText(f"Exporting {name}" if name else "Done")))
+        prog.canceled.connect(ex.cancel)
+
+        def finished(done, errors):
+            prog.close()
+            msg = f"Exported {len(done)} image{'s' if len(done) != 1 else ''} to {d}"
+            self.status(msg, 10000)
+            if errors:
+                QMessageBox.warning(self, "Export", msg + "\n\nProblems:\n" + "\n".join(errors))
+            if open_after and done:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+        ex.finished_all.connect(finished)
+        self.exporter = ex
+        ex.start()
+
+
+# --------------------------------------------------------------------------
+
+def build_style(acc=RPI_RED, dark="#B00017"):
+    return f"""
+* {{ font-family: "Helvetica Neue", "Helvetica", "Arial"; font-size: 13px; color: {TEXT}; }}
+QMainWindow, QWidget#root, QDialog, QMessageBox, QProgressDialog {{ background: {BG}; }}
+QFrame#brandbar {{ background: {acc}; min-height: 46px; max-height: 46px; }}
+QLabel#brand {{ color: #FFFFFF; font-size: 16px; font-weight: bold; letter-spacing: 2px; }}
+QLabel#brandsub {{ color: #FFFFFF; font-size: 13px; letter-spacing: 2px; }}
+QPushButton#brandbtn {{ background: transparent; border: 1px solid #FFFFFF; color: #FFFFFF;
+                       padding: 3px 10px; font-size: 12px; letter-spacing: 2px; min-height: 14px; }}
+QPushButton#brandbtn:hover {{ background: #FFFFFF; color: {acc}; }}
+QPushButton#brandbtn:pressed {{ background: #FFFFFF; color: {acc}; }}
+QFrame#tabstrip {{ background: {BG}; border-bottom: 1px solid {LINE}; }}
+QTabBar#modetabs::tab {{ background: transparent; color: {MUTED}; border: none;
+                        border-bottom: 3px solid transparent; padding: 11px 18px 8px 18px;
+                        margin-right: 6px; font-size: 12px; font-weight: bold; letter-spacing: 2px; }}
+QTabBar#modetabs::tab:hover {{ color: {TEXT}; }}
+QTabBar#modetabs::tab:selected {{ color: #FFFFFF; border-bottom: 3px solid {acc}; }}
+QRadioButton {{ spacing: 10px; }}
+QRadioButton::indicator {{ width: 12px; height: 12px; border: 1px solid #8C8C8C; border-radius: 0px; background: {BG}; }}
+QRadioButton::indicator:checked {{ background: {acc}; border-color: {acc}; }}
+QCheckBox:disabled, QRadioButton:disabled {{ color: #5A5A5A; }}
+QLabel#title {{ font-size: 14px; padding: 2px; }}
+QLabel#value {{ font-size: 14px; }}
+QLabel#muted {{ color: {MUTED}; }}
+QFrame#panel {{ border: 1px solid {LINE}; background: {BG}; }}
+QFrame#panel QLabel {{ border: none; }}
+QPushButton {{ background: {BG}; border: 1px solid #5C5C5C; border-radius: 0px;
+              padding: 6px 12px; min-height: 18px; }}
+QPushButton:hover {{ border-color: {acc}; }}
+QPushButton:pressed {{ background: {acc}; border-color: {acc}; color: #FFFFFF; }}
+QPushButton:disabled {{ color: #5A5A5A; border-color: #2E2E2E; }}
+QPushButton#step {{ min-width: 34px; max-width: 34px; min-height: 32px; max-height: 32px;
+                   padding: 0px; font-size: 18px; background: #2A2A2A; border-color: #2A2A2A; }}
+QPushButton#step:hover {{ border-color: {acc}; }}
+QPushButton#small {{ min-width: 28px; max-width: 28px; min-height: 22px; padding: 2px 0px; font-size: 15px; }}
+QPushButton:checked {{ background: {acc}; border-color: {acc}; color: #FFFFFF; }}
+QScrollArea {{ background: {BG}; border: none; }}
+QPushButton#collapser {{ min-width: 12px; max-width: 12px; padding: 0px; border: 1px solid {BG};
+                       background: {BG}; color: {MUTED}; font-size: 14px; }}
+QPushButton#collapser:hover {{ background: #222222; color: #FFFFFF; border-color: {acc}; }}
+QMenu {{ background: {BG}; border: 1px solid #5C5C5C; padding: 4px; }}
+QMenu::item {{ padding: 6px 20px 6px 10px; }}
+QMenu::item:selected {{ background: {acc}; color: #FFFFFF; }}
+QMenu::indicator {{ width: 0px; }}
+QPushButton#square {{ min-width: 38px; max-width: 38px; min-height: 26px; padding: 6px 0px; }}
+QCheckBox {{ spacing: 10px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid #8C8C8C; background: {BG}; border-radius: 0px; }}
+QCheckBox::indicator:hover {{ border-color: {acc}; }}
+QCheckBox::indicator:checked {{ background: {acc}; border-color: {acc}; }}
+QListWidget {{ background: {BG}; border: 1px solid {LINE}; outline: none; padding: 6px; }}
+QListWidget::item {{ border: 3px solid transparent; border-radius: 0px; }}
+QListWidget::item:selected {{ border: 3px solid {acc}; background: transparent; }}
+QComboBox {{ background: {BG}; border: 1px solid #5C5C5C; border-radius: 0px; padding: 5px 10px; }}
+QComboBox:hover {{ border-color: {acc}; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::down-arrow {{ image: url(__ARROW__); width: 10px; height: 6px; }}
+QComboBox QAbstractItemView {{ background: {BG}; border: 1px solid #5C5C5C;
+                              selection-background-color: {acc}; outline: none; }}
+QProgressBar {{ border: 1px solid #5C5C5C; border-radius: 0px; background: {BG}; text-align: center; }}
+QProgressBar::chunk {{ background: {acc}; }}
+QStatusBar {{ background: {BG}; border-top: 1px solid {LINE}; }}
+QStatusBar QLabel, QStatusBar {{ color: {MUTED}; }}
+QLabel#dlghead {{ font-size: 18px; font-weight: bold; }}
+QFrame#redrule {{ background: {acc}; min-height: 4px; max-height: 4px; }}
+QPushButton#primary {{ background: {acc}; border-color: {acc}; color: #FFFFFF; font-weight: bold; }}
+QPushButton#primary:hover {{ background: {dark}; border-color: {dark}; }}
+QLineEdit, QDoubleSpinBox {{ background: {BG}; border: 1px solid #5C5C5C; border-radius: 0px;
+                             padding: 5px 8px; selection-background-color: {acc}; }}
+QLineEdit:focus, QDoubleSpinBox:focus {{ border-color: {acc}; }}
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 0px; border: none; }}
+QSlider::groove:horizontal {{ height: 4px; background: #3A3A3A; border-radius: 0px; }}
+QSlider::sub-page:horizontal {{ background: {acc}; }}
+QSlider::handle:horizontal {{ background: #FFFFFF; width: 12px; height: 18px; margin: -7px 0; border-radius: 0px; }}
+QSlider::sub-page:horizontal:disabled {{ background: #4A4A4A; }}
+QSlider::handle:horizontal:disabled {{ background: #6A6A6A; }}
+QTextBrowser#changelog {{ background: {BG}; border: 1px solid {LINE}; padding: 10px; font-size: 13px; }}
+QToolTip {{ background: {BG}; color: {TEXT}; border: 1px solid {acc}; }}
+QScrollBar:vertical {{ background: {BG}; width: 10px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: #444; min-height: 30px; border-radius: 0px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
+"""
+
+
+STYLE = build_style()
+
+
+def _arrow_image() -> str:
+    """Write a tiny flat down-arrow PNG for combo boxes and return its path."""
+    import tempfile
+    from PySide6.QtGui import QPolygonF
+    from PySide6.QtCore import QPointF
+    pm = QPixmap(20, 12)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(TEXT))
+    p.drawPolygon(QPolygonF([QPointF(0, 0), QPointF(20, 0), QPointF(10, 12)]))
+    p.end()
+    path = os.path.join(tempfile.gettempdir(), "rpi_negconv_arrow.png")
+    pm.save(path)
+    return path.replace("\\", "/")
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName(ORG_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    app.setStyle("Fusion")
+    font = QFont()
+    font.setFamilies(FONT_STACK)
+    font.setPixelSize(13)
+    app.setFont(font)
+    theme = QSettings(ORG_NAME, APP_NAME).value("theme", THEMES[0][0])
+    acc, dark = next(((a, d) for n, a, d in THEMES if n == theme), THEMES[0][1:])
+    globals()["ACCENT"] = acc
+    app.setStyleSheet(build_style(acc, dark).replace("__ARROW__", _arrow_image()))
+    here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    icon_path = os.path.join(here, "icon.png")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+    w = MainWindow()
+    w.show()
+    files = [a for a in sys.argv[1:] if os.path.exists(a)]
+    if files:
+        w.add_files(files)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

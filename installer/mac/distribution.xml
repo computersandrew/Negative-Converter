@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Negative Converter</title>
+    <organization>edu.rpi.photoclub</organization>
+    <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+    <options customize="never" require-scripts="false" hostArchitectures="__ARCH__"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <background file="background.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <background-darkAqua file="background.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+
+    <choices-outline>
+        <line choice="default">
+            <line choice="edu.rpi.photoclub.negconverter"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="edu.rpi.photoclub.negconverter" visible="false">
+        <pkg-ref id="edu.rpi.photoclub.negconverter"/>
+    </choice>
+    <pkg-ref id="edu.rpi.photoclub.negconverter" version="__VERSION__" onConclusion="none">NegativeConverter-component.pkg</pkg-ref>
+</installer-gui-script>
