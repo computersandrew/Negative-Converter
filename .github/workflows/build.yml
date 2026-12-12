@@ -1,0 +1,58 @@
+name: Build installers
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-latest            # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+      - name: Build app
+        run: |
+          pyinstaller --noconfirm --windowed --name "Negative Converter" \
+            --icon icon.png --add-data "icon.png:." --add-data "installer/LICENSE.txt:." --add-data "CHANGELOG.md:." \
+            --collect-all rawpy --exclude-module pkg_resources \
+            --osx-bundle-identifier edu.rpi.photoclub.negconverter negconvert.py
+      - name: Build installer (.pkg)
+        run: bash installer/mac/build_pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NegativeConverter-macOS-installer
+          path: dist/*.pkg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+          choco upgrade innosetup -y --no-progress
+      - name: Build app
+        shell: bash
+        run: |
+          pyinstaller --noconfirm --windowed --name "Negative Converter" \
+            --icon installer/windows/icon.ico --add-data "icon.png;." --add-data "installer/LICENSE.txt;." --add-data "CHANGELOG.md;." \
+            --collect-all rawpy --exclude-module pkg_resources negconvert.py
+      - name: Build installer (Setup.exe)
+        shell: pwsh
+        run: |
+          python -c "import re;v=re.search(r'APP_VERSION = .([0-9A-Za-z.+-]+)',open('negconvert.py').read()).group(1);open('installer/windows/version.iss','w').write('#define AppVersion \x22'+v+'\x22\n')"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\windows\NegativeConverter.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NegativeConverter-Windows-installer
+          path: dist/*Setup.exe
