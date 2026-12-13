@@ -3,6 +3,20 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.4 — 2026-12-13
+
+### Added
+- **Type in any value.** Click the number under Contrast, Density, Saturation / Tone or C / M / Y, or the Straighten angle, and type a value instead of stepping to it with – / +.
+  - **Enter** or clicking away applies it, **Esc** cancels, and a comma works as the decimal point.
+  - A value outside a control's range is set to the nearest limit, and the status bar says so.
+  - While you type, letter keys go into the box instead of triggering the C/M/Y and other shortcuts.
+- **Reset All** puts every image back to how it first opened, after asking. It's one undo step.
+
+### Changed
+- **Reset Settings resets every selected thumbnail.** It used to reset only the image on screen. With several selected, the button reads "Reset N Images", and it's still one undo step.
+- **Look applies to the selected thumbnails, like Dust and the film type.** Before, choosing Frontier and then Standard could seem to affect different images: Paste Settings carried the Look along with Tone, but the Look menu only ever changed the image on screen. Now both directions cover the same images.
+- **Paste Settings has its own Look checkbox**, so you can paste tone without changing each image's look.
+
 ## 1.4.3 — 2026-12-13
 
 ### Added

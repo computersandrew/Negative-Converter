@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -2986,7 +2986,8 @@ class PasteDialog(QDialog):
     """Choose which settings to paste, and onto which images."""
 
     GROUPS = [
-        ("tone", "Tone", "Contrast, Density, Saturation / Tone, Look", True),
+        ("tone", "Tone", "Contrast, Density, Saturation / Tone", True),
+        ("look", "Look", "Standard / Frontier / Soft print curve", True),
         ("colour", "Colour adjustments", "C/M/Y trims, added on top of each image's own Auto WB", True),
         ("lock", "Lock colour to this frame",
          "Use this frame's film reading and white balance for all of them. "
@@ -3618,6 +3619,69 @@ class FolderWatch:
         return ready
 
 
+class ValueEdit(QLineEdit):
+    """A number you can type into: shows the value like a label, and on
+    click selects it so you can type a new one. Enter (or clicking away)
+    applies it, Esc puts the old value back."""
+
+    def __init__(self, on_commit, width=None):
+        super().__init__()
+        self.setObjectName("value")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if width:
+            self.setFixedWidth(width)
+        self._on_commit = on_commit
+        self._shown = ""
+        self.editingFinished.connect(self._commit)
+
+    def show_value(self, text):
+        self._shown = text
+        if not self.hasFocus():
+            self.setText(text)
+
+    def _commit(self):
+        txt = self.text().strip()
+        if txt and txt != self._shown:
+            self._on_commit(txt)
+        self.setText(self._shown)
+
+    def event(self, e):
+        # Enter / Esc belong to this field while typing, not the window's shortcuts
+        if e.type() == QEvent.Type.ShortcutOverride and \
+                e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+            e.accept()
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.clearFocus()                # -> editingFinished -> commit
+            return
+        if e.key() == Qt.Key.Key_Escape:
+            self.setText(self._shown)
+            self.clearFocus()
+            return
+        super().keyPressEvent(e)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        QTimer.singleShot(0, self.selectAll)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self.setText(self._shown)
+
+
+def parse_number(text):
+    """A typed value: '1.2', '+0.3', '-1,5', '2°' -> float, or None."""
+    t = text.strip().replace("°", "").replace(",", ".").replace("−", "-").replace("–", "-")
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
 class WatchDialog(QDialog):
     """Folder to watch, whether to open what's already there, and auto-export."""
 
@@ -3874,6 +3938,7 @@ class MainWindow(QMainWindow):
         self.thumbs.setFixedWidth(392)
         self.thumbs.setUniformItemSizes(True)
         self.thumbs.currentRowChanged.connect(self.select)
+        self.thumbs.itemSelectionChanged.connect(self._update_controls)
         body.addWidget(self.thumbs)
         self.collapse_l = button("‹", lambda: self.toggle_pane("left"), "collapser")
         self.collapse_l.setToolTip("Hide / show thumbnails (F7, Tab for both)")
@@ -3954,13 +4019,19 @@ class MainWindow(QMainWindow):
         g.addWidget(button("Clear Images", self.clear), 0, 1)
         self.skip_btn = button("Skip Image", self.toggle_skip)
         g.addWidget(self.skip_btn, 1, 0)
-        g.addWidget(button("Reset Settings", self.reset_settings), 1, 1)
-        g.addWidget(button("Copy Settings", self.copy_settings), 2, 0)
-        self.paste_btn = button("Paste Settings", self.paste_settings)
-        g.addWidget(self.paste_btn, 2, 1)
         self.watch_btn = button("Watch Folder…", self.toggle_watch)
         self.watch_btn.setToolTip("Open new scans as your tethering app saves them (Ctrl+Shift+O)")
-        g.addWidget(self.watch_btn, 3, 0, 1, 2)
+        g.addWidget(self.watch_btn, 1, 1)
+        self.reset_btn = button("Reset Settings", self.reset_settings)
+        self.reset_btn.setToolTip("Back to how the image first opened — every selected image if "
+                                  "you've selected several (Ctrl+Z to undo)")
+        g.addWidget(self.reset_btn, 2, 0)
+        rb = button("Reset All", self.reset_all)
+        rb.setToolTip("Every image back to how it first opened (Ctrl+Z to undo)")
+        g.addWidget(rb, 2, 1)
+        g.addWidget(button("Copy Settings", self.copy_settings), 3, 0)
+        self.paste_btn = button("Paste Settings", self.paste_settings)
+        g.addWidget(self.paste_btn, 3, 1)
         side.addWidget(p1)
 
         p2 = panel(); v2 = QVBoxLayout(p2); v2.setContentsMargins(14, 12, 14, 12); v2.setSpacing(10)
@@ -3979,9 +4050,8 @@ class MainWindow(QMainWindow):
         b = button("–", lambda: self.step_angle(-0.1), "small")
         b.setAutoRepeat(True)
         h.addWidget(b)
-        self.angle_label = QLabel("0.0°")
-        self.angle_label.setFixedWidth(52)
-        self.angle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.angle_label = ValueEdit(lambda txt: self.set_value("angle", txt), width=60)
+        self.angle_label.setToolTip("Click to type an angle (−10° to +10°)")
         h.addWidget(self.angle_label)
         b = button("+", lambda: self.step_angle(+0.1), "small")
         b.setAutoRepeat(True)
@@ -4293,13 +4363,13 @@ class MainWindow(QMainWindow):
                              f"border-color:{plus_color};}} QPushButton#step:hover{{border-color:#fff;}}")
             bm.setStyleSheet(f"QPushButton#step{{background:{minus_color};color:#fff;"
                              f"border-color:{minus_color};}} QPushButton#step:hover{{border-color:#fff;}}")
-        val = QLabel("1.00")
-        val.setObjectName("value")
-        val.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        val = ValueEdit(lambda txt, a=attr: self.set_value(a, txt))
+        val.setFixedWidth(64)
+        val.setToolTip(f"Click to type a value ({self.STEPS[attr][1]:g} to {self.STEPS[attr][2]:g})")
         self.value_labels[attr] = val
         self.stepper_widgets[attr] = [lab, bp, val, bm]
         g.addWidget(bp, 1, col, Qt.AlignmentFlag.AlignCenter)
-        g.addWidget(val, 2, col)
+        g.addWidget(val, 2, col, Qt.AlignmentFlag.AlignCenter)
         g.addWidget(bm, 3, col, Qt.AlignmentFlag.AlignCenter)
 
     # ---------- helpers ----------
@@ -4391,7 +4461,7 @@ class MainWindow(QMainWindow):
         p = f.params if f else Params()
         for attr, lab in self.value_labels.items():
             v = getattr(p, attr)
-            lab.setText(f"{v:+.2f}" if attr == "tone" and v else f"{v:.2f}")
+            lab.show_value(f"{v:+.2f}" if attr == "tone" and v else f"{v:.2f}")
         mode = p.mode if f else self.default_mode
         self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex([m for m, _ in MODES].index(mode))
@@ -4410,7 +4480,11 @@ class MainWindow(QMainWindow):
         self.base_btn.setText("Film Base ✓" if (f and p.base is not None and mode != "slide")
                               else "Pick Film Base")
         self.skip_btn.setText("Unskip Image" if f and f.skip else "Skip Image")
-        self.angle_label.setText(f"{p.angle:+.1f}°" if p.angle else "0.0°")
+        nsel = len({i.row() for i in self.thumbs.selectedIndexes()})
+        self.reset_btn.setText(f"Reset {nsel} Images" if nsel > 1 else "Reset Settings")
+        a = p.angle
+        self.angle_label.show_value("0.0°" if not a else
+                                    f"{a:+.1f}°" if round(a, 1) == round(a, 2) else f"{a:+.2f}°")
         for combo, val in ((self.look, p.look), (self.dust, p.dust)):
             combo.blockSignals(True)
             combo.setCurrentIndex(max(0, combo.findData(val)))
@@ -4726,6 +4800,38 @@ class MainWindow(QMainWindow):
         setattr(f.params, attr, min(max(v, lo), hi))
         self.schedule_refresh()
 
+    def set_value(self, attr, text):
+        """A value typed into one of the number fields."""
+        f = self._ready_frame()
+        if not f:
+            return
+        v = parse_number(text)
+        names = {"contrast": "Contrast", "density": "Density", "saturation": "Saturation",
+                 "tone": "Tone", "c": "C", "m": "M", "y": "Y", "angle": "Straighten"}
+        if v is None:
+            self.status(f"{names[attr]}: type a number, e.g. 1.15")
+            return
+        lo, hi = (-10.0, 10.0) if attr == "angle" else self.STEPS[attr][1:]
+        nv = round(min(max(v, lo), hi), 2)
+        if nv != round(v, 2):
+            self.status(f"{names[attr]} goes from {lo:g} to {hi:g} — set to {nv:g}", 6000)
+        if attr == "angle":
+            if nv == f.params.angle:
+                return
+            self._push_undo([f])
+            f.params.angle = nv
+            self._after_geometry(f)
+            return
+        if (attr == "tone") != (f.params.mode == "bw") and attr not in ("contrast", "density"):
+            if attr in ("c", "m", "y"):
+                self.status("C/M/Y don't apply to black & white — use Tone")
+            return
+        if nv == getattr(f.params, attr):
+            return
+        self._push_undo([f])
+        setattr(f.params, attr, nv)
+        self.schedule_refresh()
+
     def rotate(self, k):
         f = self._ready_frame()
         if not f:
@@ -4782,15 +4888,51 @@ class MainWindow(QMainWindow):
         f.params.c = f.params.m = f.params.y = 1.0
         self.schedule_refresh()
 
-    def reset_settings(self):
+    def _selected_ready(self):
+        """The selected thumbnails (when several are), else the current frame."""
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()})
+        frames = [self.frames[r] for r in rows if r < len(self.frames) and self.frames[r].ready]
+        if len(frames) > 1:
+            return frames
         f = self._ready_frame()
-        if not f:
+        return [f] if f else []
+
+    def reset_settings(self):
+        """Reset the selected images (or the current one) to how they first opened."""
+        self._reset_frames(self._selected_ready())
+
+    def reset_all(self):
+        frames = [f for f in self.frames if f.ready]
+        if not frames:
             return
-        self._push_undo([f])
-        f.params = Params(mode=f.params.mode)
-        init_frame(f, self.cb_autocrop.isChecked())
-        self._fit_frame_sizes([f])
+        n = len(frames)
+        if QMessageBox.question(
+                self, "Reset All",
+                f"Reset all {n} image{'s' if n != 1 else ''} to their original settings?\n\n"
+                "Tone, colour, look, crop, rotation, straightening, dust spots and film-base picks "
+                "go back to how each image first opened. Film type and Skip marks are kept. "
+                "You can undo this (Ctrl+Z).",
+                QMessageBox.StandardButton.Reset | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Reset:
+            return
+        self._reset_frames(frames)
+
+    def _reset_frames(self, frames):
+        if not frames:
+            return
+        if self.crop_mode:
+            self.cancel_crop()
+        self._push_undo(frames)              # one undo step for all of them
+        on = self.cb_autocrop.isChecked()
+        for f in frames:
+            f.params = Params(mode=f.params.mode)
+            init_frame(f, on)
+            self._update_thumb(f)
+        self._fit_frame_sizes(frames)
         self._reroll()
+        n = len(frames)
+        self.status(f"Reset {n} image{'s' if n != 1 else ''} to their original settings "
+                    "(Ctrl+Z to undo)" if n > 1 else f"Reset {frames[0].name} (Ctrl+Z to undo)", 6000)
         self.schedule_refresh()
 
     def toggle_skip(self):
@@ -4850,11 +4992,20 @@ class MainWindow(QMainWindow):
         self.schedule_refresh()
 
     def _look_changed(self):
-        f = self._ready_frame()
-        if not f:
+        """The Look goes to the selected thumbnails (or the current image) —
+        the same ones whichever look you pick."""
+        look = self.look.currentData()
+        frames = [f for f in self._selected_ready() if f.params.look != look]
+        if not frames:
             return
-        self._push_undo([f])
-        f.params.look = self.look.currentData()
+        self._push_undo(frames)
+        for f in frames:
+            f.params.look = look
+            if f is not self.current():
+                self._update_thumb(f)
+        n = len(frames)
+        if n > 1 or frames[0] is not self.current():
+            self.status(f"Look: {self.look.currentText()} on {n} image{'s' if n != 1 else ''}", 5000)
         self.schedule_refresh()
 
     def cycle_look(self):
@@ -5685,7 +5836,9 @@ class MainWindow(QMainWindow):
                                      for a, b, c in zip(t.auto_cmy, (sp.c, sp.m, sp.y), clip["auto_cmy"]))
             if o["tone"]:
                 p.contrast, p.density = sp.contrast, sp.density
-                p.saturation, p.tone, p.look = sp.saturation, sp.tone, sp.look
+                p.saturation, p.tone = sp.saturation, sp.tone
+            if o.get("look"):
+                p.look = sp.look
             if o.get("dust"):
                 p.dust = sp.dust
             self._update_thumb(t)
@@ -5907,6 +6060,10 @@ QRadioButton::indicator:checked {{ background: {acc}; border-color: {acc}; }}
 QCheckBox:disabled, QRadioButton:disabled {{ color: #5A5A5A; }}
 QLabel#title {{ font-size: 14px; padding: 2px; }}
 QLabel#value {{ font-size: 14px; }}
+QLineEdit#value {{ font-size: 14px; background: transparent; border: 1px solid transparent;
+    padding: 1px 2px; }}
+QLineEdit#value:hover {{ border-color: #5C5C5C; }}
+QLineEdit#value:focus {{ border-color: {acc}; background: {BG}; }}
 QLabel#muted {{ color: {MUTED}; }}
 QFrame#panel {{ border: 1px solid {LINE}; background: {BG}; }}
 QFrame#panel QLabel {{ border: none; }}
