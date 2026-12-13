@@ -25,7 +25,7 @@ jobs:
       - name: Build app
         run: |
           pyinstaller --noconfirm --windowed --name "Negative Converter" \
-            --icon icon.png --add-data "icon.png:." --add-data "installer/LICENSE.txt:." --add-data "CHANGELOG.md:." \
+            --icon icon.png --add-data "icon.png:." --add-data "logo.png:." --add-data "installer/LICENSE.txt:." --add-data "CHANGELOG.md:." \
             --collect-all rawpy --exclude-module pkg_resources \
             --osx-bundle-identifier edu.rpi.photoclub.negconverter negconvert.py
       - name: Smoke test (packaged app starts and converts)
@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           pyinstaller --noconfirm --windowed --name "Negative Converter" \
-            --icon installer/windows/icon.ico --add-data "icon.png;." --add-data "installer/LICENSE.txt;." --add-data "CHANGELOG.md;." \
+            --icon installer/windows/icon.ico --add-data "icon.png;." --add-data "logo.png;." --add-data "installer/LICENSE.txt;." --add-data "CHANGELOG.md;." \
             --collect-all rawpy --exclude-module pkg_resources negconvert.py
       - name: Smoke test (packaged app starts and converts)
         shell: pwsh
@@ -109,7 +109,7 @@ jobs:
       - name: Build app
         run: |
           pyinstaller --noconfirm --windowed --name "Negative Converter" \
-            --icon icon.png --add-data "icon.png:." --add-data "installer/LICENSE.txt:." --add-data "CHANGELOG.md:." \
+            --icon icon.png --add-data "icon.png:." --add-data "logo.png:." --add-data "installer/LICENSE.txt:." --add-data "CHANGELOG.md:." \
             --collect-all rawpy --exclude-module pkg_resources negconvert.py
       - name: Smoke test (packaged app starts and converts)
         run: QT_QPA_PLATFORM=offscreen "dist/Negative Converter/Negative Converter" --smoke-test

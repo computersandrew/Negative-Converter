@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -3619,6 +3619,19 @@ class FolderWatch:
         return ready
 
 
+def club_logo(size, dpr=1.0):
+    """The RPI Photo Club logo (logo.png, bundled with the app) at size px,
+    sharp on high-DPI screens; the app icon if the file is missing."""
+    here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    pm = QPixmap(os.path.join(here, "logo.png"))
+    if pm.isNull():
+        return QApplication.windowIcon().pixmap(size, size)
+    pm = pm.scaled(round(size * dpr), round(size * dpr), Qt.AspectRatioMode.KeepAspectRatio,
+                   Qt.TransformationMode.SmoothTransformation)
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
 class ValueEdit(QLineEdit):
     """A number you can type into: shows the value like a label, and on
     click selects it so you can type a new one. Enter (or clicking away)
@@ -4278,7 +4291,7 @@ class MainWindow(QMainWindow):
     def show_about(self):
         box = QMessageBox(self)
         box.setWindowTitle(f"About {APP_NAME}")
-        box.setIconPixmap(QApplication.windowIcon().pixmap(72, 72))
+        box.setIconPixmap(club_logo(112, self.devicePixelRatioF()))
         box.setTextFormat(Qt.TextFormat.RichText)
         box.setText(
             f"<div style='font-size:18px;font-weight:bold'>{APP_NAME}</div>"
@@ -6199,6 +6212,8 @@ def smoke_test(app):
         w.show()
         app.processEvents()
         assert rawpy is not None and tifffile is not None, "rawpy/tifffile missing"
+        here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        assert os.path.exists(os.path.join(here, "logo.png")), "logo.png missing from the app"
         neg = np.zeros((300, 400, 3), np.float32)
         neg[:] = (0.75, 0.45, 0.25)                      # orange mask
         neg[60:240, 80:320] *= np.linspace(0.15, 0.9, 240, dtype=np.float32)[None, :, None]

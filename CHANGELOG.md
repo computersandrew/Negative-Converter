@@ -3,6 +3,11 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.5 — 2026-12-13
+
+### Changed
+- **The RPI Photo Club logo** now appears in the About box, on the Windows installer's side panel and header, and in the Mac installer's sidebar (in both light and dark mode).
+
 ## 1.4.4 — 2026-12-13
 
 ### Added

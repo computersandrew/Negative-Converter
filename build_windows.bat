@@ -9,6 +9,7 @@ pyinstaller --noconfirm --windowed ^
   --name "Negative Converter" ^
   --icon installer\windows\icon.ico ^
   --add-data "icon.png;." ^
+  --add-data "logo.png;." ^
   --add-data "installer\LICENSE.txt;." ^
   --add-data "CHANGELOG.md;." ^
   --collect-all rawpy --exclude-module pkg_resources ^
