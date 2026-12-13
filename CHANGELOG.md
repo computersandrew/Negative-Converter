@@ -3,6 +3,21 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.3 — 2026-12-13
+
+### Added
+- **Watch Folder** (button under Copy / Paste Settings, or Ctrl/Cmd+Shift+O). Scan straight from a tethering app: point Negative Converter at the folder your tethering app saves into, for example EOS Utility's Remote Shooting (Preferences → Destination Folder). Each new scan opens as soon as it's completely written.
+  - **Shows the newest frame** so you can check focus, crop and exposure before the next shot. If you're looking at an earlier frame, or are in the middle of a crop, heal or film-base pick, it leaves you there.
+  - **Waits for files to finish.** A file only opens once its size has stopped changing and it can be read, so half-written raws never load.
+  - **Finds the right files.** Raw files in subfolders count too (for tethering apps that save into dated folders). With RAW+JPEG only the raw opens, and hidden and temp files are ignored.
+  - **Roll corrections firm up as frames arrive.** Fix Distortion, matching frame sizes and Roll Analysis colour all keep learning, and earlier frames follow. The first frame starts from the correction last learned for that scan size. Your own edits and hand-set crops are never changed.
+  - **Optional auto-export.** Pick the format and folder once, and each frame is exported as soon as its corrections settle. If a frame changes later (the roll's colour firms up, or you edit it), it's exported again into the same file. Those re-exports wait for a pause between scans, so they don't slow you down while shooting.
+  - **WATCHING** in the top bar shows the folder, and the button turns into **Stop Watching**. You can also choose to open the scans already in the folder when you start.
+
+### Fixed
+- Learning the roll's corrections again no longer redoes work for frames it has already measured, so adding scans to a big roll stays quick.
+- Two distortion corrections can no longer run at once. If more scans arrived while frames were being redone, an older correction could finish last and win.
+
 ## 1.4.2 — 2026-12-13
 
 ### Security

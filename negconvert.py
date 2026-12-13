@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
-from PySide6.QtCore import QEvent, QMarginsF, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
+from PySide6.QtCore import QEvent, QItemSelectionModel, QMarginsF, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QTextBrowser, QMenu,
@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -1330,7 +1330,11 @@ def learn_distortion(measures):
     """One correction for a set of scans from the same setup: the median of
     each scan's own fit, so one odd frame can't skew it. Returns
     (D, frames used) or (None, 0)."""
-    fits = [d for d in (fit_distortion(m) for m in measures if m) if d is not None]
+    def fit(m):                 # each scan's fit is kept with its measurement:
+        if "_fit" not in m:     # learning reruns as frames arrive
+            m["_fit"] = fit_distortion(m)
+        return m["_fit"]
+    fits = [d for d in (fit(m) for m in measures if m) if d is not None]
     if not fits:
         return None, 0
 
@@ -2359,11 +2363,12 @@ class Exporter(QThread):
             job = list(self.jobs[i])
             job += [None, [], None][len(job) - 3:]
             path, p, lv, coef, spots, D = job[:6]
+            out = job[6] if len(job) > 6 else None
             name = os.path.basename(path)
             if self._cancel.is_set():
                 return
             try:
-                done[i] = self._export_one(path, p, lv, coef, spots or [], D)
+                done[i] = self._export_one(path, p, lv, coef, spots or [], D, out)
             except Exception as e:  # noqa: BLE001
                 if not self._cancel.is_set():
                     with lock:
@@ -2382,6 +2387,7 @@ class Exporter(QThread):
         except Exception as e:  # noqa: BLE001 - never leave the progress dialog hanging
             errors.append(str(e))
         self.progress.emit(len(self.jobs), "")
+        self.results = done                 # per job: the file written, or None
         self.finished_all.emit([d for d in done if d], errors)
 
     def _decode(self, path, p):
@@ -2408,7 +2414,7 @@ class Exporter(QThread):
         nw, _ = fit_megapixels(w, h, self.max_mp)
         return nw * 2 <= w
 
-    def _export_one(self, path, p, lv, coef, spots, D=None):
+    def _export_one(self, path, p, lv, coef, spots, D=None, out_stem=None):
         arr, scale = self._decode(path, p)
         arr = undistort(arr, D, getattr(self, "_strips", None))
         raw_hw = arr.shape[:2]
@@ -2481,7 +2487,7 @@ class Exporter(QThread):
         if bits == 16:
             if (nw, nh) != (w, h):
                 out = resize_u16(out, nw, nh)
-            dest = unique_path(os.path.join(self.outdir, stem + ".tif"))
+            dest = out_stem + ".tif" if out_stem else unique_path(os.path.join(self.outdir, stem + ".tif"))
             save_tiff(dest, out, meta)
         else:
             if (nw, nh) != (w, h):
@@ -2491,7 +2497,7 @@ class Exporter(QThread):
                 bpl = q.bytesPerLine()
                 out = np.frombuffer(q.constBits(), np.uint8, count=bpl * nh).reshape(nh, bpl)[:, :nw * 3] \
                         .reshape(nh, nw, 3).copy()
-            dest = unique_path(os.path.join(self.outdir, stem + ".jpg"))
+            dest = out_stem + ".jpg" if out_stem else unique_path(os.path.join(self.outdir, stem + ".jpg"))
             if not save_jpeg(dest, out, self.quality, meta):
                 raise RuntimeError("could not write JPEG")
         return dest
@@ -2500,16 +2506,17 @@ class Exporter(QThread):
 class ExportDialog(QDialog):
     """Format, JPEG quality, megapixel cap and the new output folder."""
 
-    def __init__(self, parent, count, default_parent, settings):
+    def __init__(self, parent, count, default_parent, settings, auto=False):
         super().__init__(parent)
         self.settings = settings
-        self.setWindowTitle("Export")
+        self.setWindowTitle("Auto-Export" if auto else "Export")
         self.setMinimumWidth(520)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(14)
 
-        head = QLabel(f"Export {count} image{'s' if count != 1 else ''}")
+        head = QLabel("Export each new frame" if auto else
+                      f"Export {count} image{'s' if count != 1 else ''}")
         head.setObjectName("dlghead")
         lay.addWidget(head)
         bar = QFrame()
@@ -2583,6 +2590,7 @@ class ExportDialog(QDialog):
         self.open_after = QCheckBox("Open folder when done")
         self.open_after.setChecked(settings.value("exp_open", True, type=bool))
         g.addWidget(self.open_after, 9, 1, 1, 2)
+        self.open_after.setVisible(not auto)
         g.setColumnStretch(1, 1)
 
         self.fmt.currentIndexChanged.connect(self._fmt_changed)
@@ -2591,7 +2599,7 @@ class ExportDialog(QDialog):
         row = QHBoxLayout()
         row.addStretch(1)
         cancel = button("Cancel", self.reject)
-        ok = button("Export", self.accept, "primary")
+        ok = button("Start" if auto else "Export", self.accept, "primary")
         ok.setDefault(True)
         cancel.setFixedWidth(110)
         ok.setFixedWidth(110)
@@ -2599,6 +2607,7 @@ class ExportDialog(QDialog):
         row.addWidget(ok)
         lay.addSpacing(6)
         lay.addLayout(row)
+        self._auto = auto
 
     @staticmethod
     def _lab(t):
@@ -2639,7 +2648,8 @@ class ExportDialog(QDialog):
         s.setValue("exp_quality", self.quality.value())
         s.setValue("exp_mp", self.mp.value())
         s.setValue("exp_parent", parent)
-        s.setValue("exp_open", self.open_after.isChecked())
+        if not self._auto:
+            s.setValue("exp_open", self.open_after.isChecked())
         s.setValue("exp_film", self.film.text().strip())
         s.setValue("exp_camera", self.camera.text().strip())
         s.setValue("exp_artist", self.artist.text().strip())
@@ -3493,6 +3503,198 @@ def button(text, slot=None, name=None):
 
 
 # --------------------------------------------------------------------------
+# Watch Folder: open scans as a tethering app (EOS Utility, ...) saves them
+# --------------------------------------------------------------------------
+
+WATCH_DEPTH = 2          # raw files in subfolders this deep count too (dated folders)
+WATCH_POLL_MS = 700
+TWIN_WAIT = 3.0          # a JPEG waits this long for its raw twin (RAW+JPEG shooting)
+AUTO_EXPORT_QUIET = 2.5  # auto-export a frame once it has stopped changing this long
+AUTO_REEXPORT_IDLE = 20.0  # frames already exported are redone (roll-wide changes, your
+                           # edits) once no new scan has arrived for this long
+
+
+def _pkey(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def watch_scan(root):
+    """The scans in a watched folder, as {path: (size, mtime)}: raw files in it
+    and its subfolders (up to WATCH_DEPTH), other images only directly in it
+    (so exports, which go into a new subfolder, never come back in)."""
+    out = {}
+
+    def walk(d, depth):
+        try:
+            it = os.scandir(d)
+        except OSError:
+            return
+        with it:
+            for e in it:
+                if e.name.startswith((".", "~")):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if depth < WATCH_DEPTH:
+                            walk(e.path, depth + 1)
+                        continue
+                    ext = os.path.splitext(e.name)[1].lower()
+                    if ext in RAW_EXTS or (ext in IMG_EXTS and depth == 0):
+                        st = e.stat()
+                        out[e.path] = (st.st_size, st.st_mtime)
+                except OSError:
+                    continue
+    walk(root, 0)
+    return out
+
+
+def _has_raw_twin(path, paths):
+    """IMG_0001.JPG next to IMG_0001.CR3 (RAW+JPEG): the raw is the scan."""
+    d, n = os.path.split(path)
+    stem = os.path.splitext(n)[0].lower()
+    for q in paths:
+        qd, qn = os.path.split(q)
+        qs, qe = os.path.splitext(qn)
+        if qe.lower() in RAW_EXTS and qs.lower() == stem and _pkey(qd) == _pkey(d):
+            return True
+    return False
+
+
+def watch_existing(root):
+    """Scans already in a folder, oldest first, leaving out RAW+JPEG twins."""
+    seen = watch_scan(root)
+    keep = [p for p in seen if seen[p][0] > 0 and not (
+        os.path.splitext(p)[1].lower() in (".jpg", ".jpeg") and _has_raw_twin(p, seen))]
+    return sorted(keep, key=lambda p: (seen[p][1], p))
+
+
+class FolderWatch:
+    """Finds new scans in a folder once they are completely written: a file
+    counts after its size and time have stayed the same for two looks in a row
+    (a tethering app writes a raw over a second or so) and it can be opened."""
+
+    def __init__(self, root, known=()):
+        self.root = root
+        self.known = {_pkey(p) for p in known}   # open already, or left out on purpose
+        self.pending = {}                        # key -> [(size, mtime), steady looks, steady since]
+
+    def poll(self, now=None):
+        now = time.time() if now is None else now
+        seen = watch_scan(self.root)
+        keys = {}
+        ready = []
+        for path, sig in sorted(seen.items(), key=lambda kv: (kv[1][1], kv[0])):
+            k = _pkey(path)
+            keys[k] = path
+            if k in self.known:
+                continue
+            pend = self.pending.get(k)
+            if sig[0] <= 0 or pend is None or pend[0] != sig:
+                self.pending[k] = [sig, 0, None]           # new, empty or still being written
+                continue
+            pend[1] += 1
+            if pend[1] < 2:
+                continue
+            if pend[2] is None:
+                pend[2] = now
+            if os.path.splitext(path)[1].lower() in (".jpg", ".jpeg"):
+                if _has_raw_twin(path, seen):
+                    self.known.add(k)                      # the raw is the scan
+                    del self.pending[k]
+                    continue
+                if now - pend[2] < TWIN_WAIT:
+                    continue                               # give its raw a moment to land
+            try:
+                with open(path, "rb") as fh:               # Windows: still locked by the writer
+                    fh.read(1)
+            except OSError:
+                continue
+            self.known.add(k)
+            del self.pending[k]
+            ready.append(path)
+        for k in list(self.pending):
+            if k not in keys:
+                del self.pending[k]                        # deleted or renamed before it settled
+        return ready
+
+
+class WatchDialog(QDialog):
+    """Folder to watch, whether to open what's already there, and auto-export."""
+
+    def __init__(self, parent, start_dir):
+        super().__init__(parent)
+        self.setWindowTitle("Watch Folder")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(14)
+        head = QLabel("Watch a folder")
+        head.setObjectName("dlghead")
+        lay.addWidget(head)
+        bar = QFrame()
+        bar.setObjectName("redrule")
+        lay.addWidget(bar)
+        info = QLabel("New scans saved into this folder open here as they arrive, and the newest "
+                      "one is shown so you can check it before the next shot. Point your tethering "
+                      "app (for example EOS Utility's Remote Shooting, under Preferences → "
+                      "Destination Folder) at the same folder. Raw files in its subfolders count "
+                      "too. With RAW+JPEG, only the raw is opened.")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        row = QHBoxLayout()
+        self.path = QLineEdit(start_dir)
+        self.path.editingFinished.connect(self._count)
+        row.addWidget(self.path, 1)
+        row.addWidget(button("Choose…", self._browse))
+        lay.addLayout(row)
+        self.existing = QCheckBox()
+        lay.addWidget(self.existing)
+        self.auto = QCheckBox("Export each frame when it's ready")
+        self.auto.setToolTip("Each new frame is exported once its corrections settle, and exported "
+                             "again (same file) whenever it changes — you choose the format and "
+                             "folder next")
+        lay.addWidget(self.auto)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("Cancel", self.reject)
+        ok = button("Start Watching", self.accept, "primary")
+        ok.setDefault(True)
+        cancel.setFixedWidth(110)
+        ok.setFixedWidth(150)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        lay.addSpacing(6)
+        lay.addLayout(row)
+        self.found = []
+        self._count()
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder to watch", self.path.text())
+        if d:
+            self.path.setText(d)
+            self._count()
+
+    def _count(self):
+        d = self.path.text().strip()
+        self.found = watch_existing(d) if os.path.isdir(d) else []
+        n = len(self.found)
+        self.existing.setText(f"Also open the {n} scan{'s' if n != 1 else ''} already in it" if n
+                              else "No scans in it yet")
+        self.existing.setEnabled(n > 0)
+        if not n:
+            self.existing.setChecked(False)
+
+    def accept(self):
+        d = self.path.text().strip()
+        if not os.path.isdir(d):
+            QMessageBox.warning(self, "Watch Folder", "Choose a folder that exists to watch.")
+            return
+        self._count()
+        self.folder = os.path.abspath(d)
+        super().accept()
+
+
+# --------------------------------------------------------------------------
 # Main window
 # --------------------------------------------------------------------------
 
@@ -3513,6 +3715,14 @@ class MainWindow(QMainWindow):
         self.frames: list[Frame] = []
         self.cur = -1
         self.loaders: list[Loader] = []
+        self._redistort = False
+        self._watch: FolderWatch | None = None
+        self._watched: list = []             # frames that arrived while watching
+        self._watch_timer = QTimer(self, interval=WATCH_POLL_MS)
+        self._watch_timer.timeout.connect(self._watch_tick)
+        self._auto = None                    # auto-export: dict(dest, opts) while on
+        self._auto_out, self._auto_done, self._auto_seen = {}, {}, {}
+        self._auto_exporter = None
         self.exporter: Exporter | None = None
         self.crop_mode = False
         self.undo_stack: list = []
@@ -3602,6 +3812,11 @@ class MainWindow(QMainWindow):
         bl.addSpacing(14)
         bl.addWidget(t2)
         bl.addStretch(1)
+        self.watch_label = QLabel("")
+        self.watch_label.setObjectName("brandsub")
+        self.watch_label.setVisible(False)
+        bl.addWidget(self.watch_label)
+        bl.addSpacing(18)
         self.count_label = QLabel("")
         self.count_label.setObjectName("brandsub")
         bl.addWidget(self.count_label)
@@ -3743,6 +3958,9 @@ class MainWindow(QMainWindow):
         g.addWidget(button("Copy Settings", self.copy_settings), 2, 0)
         self.paste_btn = button("Paste Settings", self.paste_settings)
         g.addWidget(self.paste_btn, 2, 1)
+        self.watch_btn = button("Watch Folder…", self.toggle_watch)
+        self.watch_btn.setToolTip("Open new scans as your tethering app saves them (Ctrl+Shift+O)")
+        g.addWidget(self.watch_btn, 3, 0, 1, 2)
         side.addWidget(p1)
 
         p2 = panel(); v2 = QVBoxLayout(p2); v2.setContentsMargins(14, 12, 14, 12); v2.setSpacing(10)
@@ -3918,6 +4136,7 @@ class MainWindow(QMainWindow):
         ("Space  /  Shift+Space", "Next / previous image"),
         ("Page Down  /  Page Up", "Next / previous image"),
         ("Ctrl+O", "Add images"),
+        ("Ctrl+Shift+O", "Watch a folder / stop watching"),
         ("Ctrl+E  /  Ctrl+Shift+E", "Export selection / export all"),
         ("Ctrl+Shift+P", "Contact sheet"),
         ("H  or  F1", "This list"),
@@ -3962,6 +4181,7 @@ class MainWindow(QMainWindow):
         key(Qt.Key.Key_PageDown, self.next)
         key(Qt.Key.Key_PageUp, self.prev)
         key(QKeySequence.StandardKey.Open, self.add_dialog)
+        key("Ctrl+Shift+O", self.toggle_watch)
         key("Ctrl+E", self.export_selection)
         key("Ctrl+Shift+E", self.export_all)
         key("H", self.show_keys)
@@ -4321,6 +4541,145 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         self.add_files([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+    # ---------- watch folder ----------
+    def toggle_watch(self):
+        if self._watch is not None:
+            self.stop_watch()
+            return
+        start = self.settings.value("watchdir", "") or self.settings.value("lastdir", os.path.expanduser("~"))
+        dlg = WatchDialog(self, start)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        folder = dlg.folder
+        auto = None
+        if dlg.auto.isChecked():
+            ed = ExportDialog(self, 0, folder, self.settings, auto=True)
+            if ed.exec() != QDialog.DialogCode.Accepted:
+                return
+            auto = dict(dest=ed.dest, opts=ed.options())
+        self.settings.setValue("watchdir", folder)
+        existing = dlg.found if dlg.existing.isChecked() else []
+        known = set(watch_scan(folder)) | {f.path for f in self.frames}
+        self._watch = FolderWatch(folder, known)
+        self._watched = []
+        self._auto = auto
+        self._auto_out, self._auto_done, self._auto_seen = {}, {}, {}
+        if existing:
+            self._watch_add(existing, follow=False)
+        self._watch_timer.start()
+        name = os.path.basename(folder.rstrip("/\\")) or folder
+        self.watch_label.setText("WATCHING  " + name.upper() + ("  ·  AUTO-EXPORT" if auto else ""))
+        self.watch_label.setToolTip(folder + (f"\nExporting to {auto['dest']}" if auto else ""))
+        self.watch_label.setVisible(True)
+        self.watch_btn.setText("Stop Watching")
+        self.watch_btn.setCheckable(True)
+        self.watch_btn.setChecked(True)
+        self.status(f"Watching {folder} — new scans open as they arrive", 10000)
+
+    def stop_watch(self):
+        self._watch_timer.stop()
+        self._watch = None
+        self._auto = None
+        self.watch_label.setVisible(False)
+        self.watch_btn.setChecked(False)
+        self.watch_btn.setCheckable(False)
+        self.watch_btn.setText("Watch Folder…")
+        self.status("Stopped watching the folder", 6000)
+
+    def _watch_tick(self):
+        w = self._watch
+        if w is None:
+            return
+        if not os.path.isdir(w.root):
+            self.status(f"Can't see {w.root} — still watching for it to come back", 2000)
+            return
+        ready = w.poll()
+        if ready:
+            self._watch_add(ready)
+        self._auto_tick()
+
+    def _watch_add(self, paths, follow=True):
+        """Open newly arrived scans; show the newest unless you're busy with
+        an earlier frame or a crop, heal or film-base pick."""
+        open_now = {_pkey(f.path) for f in self.frames}
+        paths = [p for p in paths if _pkey(p) not in open_now]
+        if not paths:
+            return
+        follow = follow and (self.cur < 0 or self.cur == len(self.frames) - 1) and \
+            not (self.crop_mode or self.base_mode or self.view.heal_mode) and \
+            len(self.thumbs.selectedIndexes()) <= 1
+        n0 = len(self.frames)
+        self.add_files(paths)
+        added = self.frames[n0:]
+        self._watched.extend(added)
+        self._watch_arrival = time.time()
+        if follow and added:
+            self.thumbs.setCurrentRow(len(self.frames) - 1,
+                                      QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self.thumbs.scrollToItem(self.thumbs.item(len(self.frames) - 1))
+        names = ", ".join(os.path.basename(p) for p in paths[:3]) + (" …" if len(paths) > 3 else "")
+        self.status(f"New scan{'s' if len(paths) != 1 else ''}: {names}", 6000)
+
+    # ---------- auto-export while watching ----------
+    def _frame_sig(self, f):
+        """Everything an export depends on: re-export when it changes."""
+        lens = self._lens_for(f)
+        return repr((f.params, f.levels, f.distort, None if lens is None else np.asarray(lens).tolist()))
+
+    def _auto_tick(self):
+        """Export watched frames once their corrections have settled (nothing
+        loading or being redone, and no change for a moment). A frame that
+        changes later (the roll's colour and corrections firm up as frames
+        arrive, or you edit it) is exported again into the same file, once
+        there's a pause between scans, so shooting isn't slowed by re-exports."""
+        a = self._auto
+        if a is None or self.loaders or self._roll_timer.isActive() or \
+                (self._auto_exporter is not None and self._auto_exporter.isRunning()):
+            return
+        now = time.time()
+        idle = now - getattr(self, "_watch_arrival", 0.0) >= AUTO_REEXPORT_IDLE
+        todo = []
+        for f in self._watched:
+            if f not in self.frames or not f.ready or f.error or f.skip or \
+                    (self.crop_mode and f is self.current()):
+                continue
+            sig = self._frame_sig(f)
+            seen = self._auto_seen.get(f)
+            if seen is None or seen[0] != sig:
+                self._auto_seen[f] = (sig, now)
+                continue
+            if now - seen[1] >= AUTO_EXPORT_QUIET and self._auto_done.get(f) != sig and \
+                    (f not in self._auto_done or idle):   # new frames first; redos in a pause
+                todo.append((f, sig))
+        if not todo:
+            return
+        ext = ".tif" if a["opts"]["fmt"] == "tif" else ".jpg"
+        jobs = []
+        for f, _ in todo:
+            out = self._auto_out.get(f)
+            if out is None:                  # a name of its own, kept for re-exports
+                stem = os.path.splitext(os.path.basename(f.path))[0]
+                out, n = os.path.join(a["dest"], stem), 2
+                taken = set(self._auto_out.values())
+                while out in taken or os.path.exists(out + ext):
+                    out, n = os.path.join(a["dest"], f"{stem} {n}"), n + 1
+                self._auto_out[f] = out
+            jobs.append((f.path, copy_params(f.params), f.levels, self._lens_for(f),
+                         active_spots(f), f.distort, out))
+        ex = Exporter(jobs, a["dest"], **a["opts"])
+
+        def finished(done, errors, ex=ex, todo=todo):
+            for (f, sig), res in zip(todo, getattr(ex, "results", [None] * len(todo))):
+                self._auto_done[f] = sig     # also on failure: retried when the frame changes
+            if errors:
+                self.status("Auto-export: " + "; ".join(errors), 10000)
+            elif done:
+                self.status(f"Auto-exported {', '.join(os.path.basename(d) for d in done[:3])}"
+                            + (" …" if len(done) > 3 else ""), 5000)
+        ex.finished_all.connect(finished)
+        self._auto_exporter = ex
+        ex.start()
 
     # ---------- navigation ----------
     def select(self, row):
@@ -4969,7 +5328,10 @@ class MainWindow(QMainWindow):
     def shutdown_threads(self):
         for ld in list(self.loaders):
             ld.cancel()
-        threads = list(self.loaders) + [self.exporter, self._full_loader, self._updater] + \
+        self._watch_timer.stop()
+        if self._auto_exporter is not None:
+            self._auto_exporter.cancel()
+        threads = list(self.loaders) + [self.exporter, self._auto_exporter, self._full_loader, self._updater] + \
             list(self._tile_workers)
         for t in threads:
             if t is not None and t.isRunning():
@@ -5052,8 +5414,14 @@ class MainWindow(QMainWindow):
                 if (only is not None and f not in only) or not p.crop_auto or \
                         (self.crop_mode and f is self.current()):
                     continue
-                img = straighten(orient(geom_source(f), p.rot, p.mirror), p.angle)
-                new = fit_frame_length(img, p.crop, ratio)
+                key = (id(f.preview), f.distort, tuple(p.crop), ratio, p.rot, p.mirror, p.angle)
+                cached = getattr(f, "_fit_cache", None)
+                if cached and cached[0] == key:
+                    new = cached[1]
+                else:
+                    img = straighten(orient(geom_source(f), p.rot, p.mirror), p.angle)
+                    new = fit_frame_length(img, p.crop, ratio)
+                    f._fit_cache = (key, new)
                 if new != tuple(p.crop):
                     p.crop = new
                     if not f.locked:
@@ -5115,6 +5483,9 @@ class MainWindow(QMainWindow):
                 todo.append(f)
         if not todo:
             return False
+        if any(isinstance(t, Reprocessor) and t.isRunning() for t in self.loaders):
+            self._redistort = True           # one redo at a time: this follows when it ends
+            return True
         if self.crop_mode:
             self.cancel_crop()
         rp = Reprocessor(todo, dmap, dict(self.lens) if self.cb_lens.isChecked() else {})
@@ -5152,6 +5523,10 @@ class MainWindow(QMainWindow):
         rp = self.sender()
         if rp in self.loaders:
             self.loaders.remove(rp)
+        if self._redistort:                  # the correction changed again meanwhile
+            self._redistort = False
+            if self._apply_distortion():
+                return
         self._full = None                    # zoom re-reads the scan with the new correction
         self._fit_frame_sizes()
         self._save_timer.start()

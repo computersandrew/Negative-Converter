@@ -17,6 +17,7 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | | |
 |---|---|
 | **Add / Clear / drag-and-drop** | RAW (RW2, DNG, CR2/CR3, NEF, ARW, RAF, ORF, PEF…), TIFF, JPEG, PNG. Drop a folder to add everything in it. |
+| **Watch Folder** | Scan straight from a tethering app: **Watch Folder…** (Ctrl/Cmd+Shift+O) opens each new scan as it's saved into the folder, for example by EOS Utility's Remote Shooting (Preferences → Destination Folder). The app waits until a file is completely written, then shows the newest frame so you can check it before the next shot. It won't pull you away if you're looking at an earlier frame or are mid-crop. Raw files in subfolders (dated folders) count too. With RAW+JPEG only the raw opens, and temp files are ignored. Roll corrections (distortion, frame size, Roll Analysis colour) firm up as frames arrive, and earlier frames follow; your own edits are kept. Optional **auto-export**: each frame is exported once it settles, and exported again into the same file if it changes later. Those re-exports wait for a pause between scans, so shooting isn't slowed. **WATCHING** shows in the top bar; click **Stop Watching** to end. |
 | **Film type tabs** | **Color Negative**, **Black & White** or **Slide** across the top (keys 1 / 2 / 3). Clicking a tab switches the selected images and sets the type for newly added ones. B&W swaps Saturation for a warm/cool **Tone** control and hides C/M/Y. Slide skips inversion, and neutral settings reproduce the slide as shot. |
 | **Auto Crop** | Trims backlight, holder, film rebate, the strip between frames and fogged film edges. A second pass at full resolution cuts past any sharp straight step within 4.5% of each edge. Scans with no border are left alone, and in Slide mode only the dark mount counts as border. |
 | **Fix Lens Falloff** | Removes the bright, tinted corners and edges caused by vignetting in the scanning lens, which Lightroom normally removes with a lens profile before Negative Lab Pro sees the file. The falloff is learned from your own thin negatives (it needs at least two), remembered for that camera's scan size, and applied to previews and full-resolution exports. Untick it to compare. |
@@ -86,6 +87,7 @@ Press **H** (or F1) in the app for this list.
 | Space / Shift+Space | Next / previous image (also Page Down / Page Up) |
 | I | About / credits |
 | Cmd/Ctrl+O | Add images |
+| Cmd/Ctrl+Shift+O | Watch a folder / stop watching |
 | Cmd/Ctrl+E, Cmd/Ctrl+Shift+E | Export selection, export all |
 | Cmd/Ctrl+Shift+P | Contact sheet |
 
