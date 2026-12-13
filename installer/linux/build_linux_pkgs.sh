@@ -39,16 +39,38 @@ exec "$HERE/usr/lib/negative-converter/Negative Converter" "$@"
 RUN
 chmod +x "$AD/AppRun"
 
-TOOL="build/appimagetool-$ARCH.AppImage"
-if [ ! -x "$TOOL" ]; then
-  curl -fL -o "$TOOL" \
-    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
-  chmod +x "$TOOL"
-fi
+# appimagetool and the AppImage runtime are fixed releases, checked against
+# known SHA-256 checksums, so a changed or tampered download stops the build.
+# To update: change the version, download both files, and put their
+# `sha256sum` here.
+AIT_VERSION="1.9.1"
+RUNTIME_VERSION="20251108"
+case "$ARCH" in
+  x86_64) AIT_SHA="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          RUNTIME_SHA="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d" ;;
+  *)      AIT_SHA=""; RUNTIME_SHA="" ;;
+esac
+fetch() {   # $1 = url, $2 = file, $3 = expected sha256 ("" = unknown for this CPU)
+  if [ ! -f "$2" ]; then
+    curl -fL -o "$2.part" "$1"
+    mv "$2.part" "$2"
+  fi
+  if [ -n "$3" ]; then
+    echo "$3  $2" | sha256sum -c - || { rm -f "$2"; echo "Checksum mismatch for $2 - refusing to use it"; exit 1; }
+  else
+    echo "WARNING: no known checksum for $2 on $ARCH; it was not verified"
+  fi
+}
+mkdir -p build
+TOOL="build/appimagetool-$AIT_VERSION-$ARCH.AppImage"
+RUNTIME="build/runtime-$RUNTIME_VERSION-$ARCH"
+fetch "https://github.com/AppImage/appimagetool/releases/download/$AIT_VERSION/appimagetool-$ARCH.AppImage" "$TOOL" "$AIT_SHA"
+fetch "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERSION/runtime-$ARCH" "$RUNTIME" "$RUNTIME_SHA"
+chmod +x "$TOOL"
 OUT_AI="dist/NegativeConverter-$VERSION-Linux-$ARCH.AppImage"
 rm -f "$OUT_AI"
 # extract-and-run: works without FUSE (CI runners, containers)
-ARCH=$ARCH APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$AD" "$OUT_AI"
+ARCH=$ARCH APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream --runtime-file "$RUNTIME" "$AD" "$OUT_AI"
 
 # ---------------- .deb ----------------
 DR="build/deb/negative-converter_${VERSION}_$DEBARCH"

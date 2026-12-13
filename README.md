@@ -131,6 +131,19 @@ PyInstaller and the installer tools only build for the OS they run on.
 The version comes from `APP_VERSION` in `negconvert.py`. Change it there and both
 installers follow. Add a matching section to `CHANGELOG.md` for each release.
 
+Builds use exact, pinned versions of everything they download:
+- Python packages: `requirements-build.txt`. `requirements.txt` keeps looser
+  minimums for running from source.
+- GitHub Actions: pinned to commits.
+- Inno Setup: a fixed version.
+- appimagetool and the AppImage runtime: fixed releases, checked against SHA-256
+  checksums in `installer/linux/build_linux_pkgs.sh`.
+
+Dependabot (`.github/dependabot.yml`) opens a pull request each week when any of
+these has an update. The pull request runs the full build and install tests, so
+merge it when they pass. Updating rawpy is how support for new cameras' raw files
+arrives. appimagetool, the runtime and Inno Setup are bumped by hand.
+
 ### Unsigned installers
 
 Neither installer is code-signed, which requires a paid Apple Developer ID or a Windows
@@ -145,6 +158,13 @@ signing certificate. So the first time:
   `sudo apt install ./negative-converter_*_amd64.deb` and the `.rpm` with
   `sudo dnf install ./negative-converter-*.x86_64.rpm`. None of them has an install
   wizard, so the license agreement is shown on first launch.
+
+### Checking a download
+
+Each release lists the SHA-256 of every file (and attaches them as
+`SHA256SUMS.txt`). To confirm a download is the one GitHub built, compare it with
+`shasum -a 256 <file>` on a Mac or Linux, or `Get-FileHash <file>` in Windows
+PowerShell. Only download from this repository's Releases page.
 
 The GitHub-built Mac installer is for Apple Silicon. For Intel Macs, run
 `build_mac.sh` on an Intel Mac.

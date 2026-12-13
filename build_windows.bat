@@ -4,8 +4,7 @@ REM The Setup wizard needs Inno Setup 6.3+:  winget install JRSoftware.InnoSetup
 cd /d "%~dp0"
 py -3 -m venv .venv || python -m venv .venv
 call .venv\Scripts\activate.bat
-python -m pip install --upgrade pip
-pip install -r requirements.txt pyinstaller pillow
+python -m pip install -r requirements-build.txt
 pyinstaller --noconfirm --windowed ^
   --name "Negative Converter" ^
   --icon installer\windows\icon.ico ^

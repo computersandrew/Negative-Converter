@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -2130,6 +2130,20 @@ REPO = "computersandrew/Negative-Converter"
 RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
 
 
+def release_url(url):
+    """The update notice only ever links to this project's own release pages,
+    whatever the update check returned."""
+    url = str(url or "")
+    return url if url.startswith(f"https://github.com/{REPO}/releases/") else RELEASES_URL
+
+
+def open_web_link(url):
+    """Open a link from release notes in the browser: web pages only, never
+    local files or other kinds of link."""
+    if url.scheme() in ("https", "http"):
+        QDesktopServices.openUrl(url)
+
+
 def version_tuple(v):
     """'v1.3.10' -> (1, 3, 10); anything unparsable sorts lowest."""
     import re
@@ -2159,7 +2173,7 @@ class UpdateChecker(QThread):
                 data = json.loads(r.read().decode("utf-8"))
             tag = str(data.get("tag_name", ""))
             self.result.emit(dict(tag=tag, version=tag.lstrip("vV"),
-                                  url=data.get("html_url") or RELEASES_URL,
+                                  url=release_url(data.get("html_url")),
                                   notes=data.get("body") or ""), None)
         except Exception as e:  # noqa: BLE001 - offline, rate limited, ...
             self.result.emit(None, str(e))
@@ -4852,7 +4866,8 @@ class MainWindow(QMainWindow):
                              "carry over."))
         view = QTextBrowser()
         view.setObjectName("changelog")
-        view.setOpenExternalLinks(True)
+        view.setOpenLinks(False)
+        view.anchorClicked.connect(open_web_link)
         view.setMarkdown(info.get("notes") or "")
         lay.addWidget(view, 1)
         row = QHBoxLayout()
@@ -4867,7 +4882,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(row)
         r = dlg.exec()
         if r == QDialog.DialogCode.Accepted:
-            QDesktopServices.openUrl(QUrl(info.get("url") or RELEASES_URL))
+            QDesktopServices.openUrl(QUrl(release_url(info.get("url"))))
         elif r == 2:
             self.settings.setValue("upd/skip", info["version"])
             self.update_btn.setVisible(False)

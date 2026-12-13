@@ -1,0 +1,18 @@
+# Proposes updates to the pinned build dependencies as pull requests.
+# Each one runs the full build and install tests; merge it when they pass.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      python-packages:
+        patterns: ["*"]

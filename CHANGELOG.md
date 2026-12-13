@@ -3,6 +3,20 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.2 — 2026-12-13
+
+### Security
+- **Checksums for every download.** Each release now lists the SHA-256 of every installer and attaches them as `SHA256SUMS.txt`, so you can confirm a download is the one GitHub built (see *Checking a download* in the README).
+- **The update notice only links to this project's own release page,** whatever the update check gets back. Links in its release notes open only web pages, never files on your computer.
+- **Builds no longer pull in whatever is newest:**
+  - Every Python package is pinned to an exact, tested version (`requirements-build.txt`).
+  - Every GitHub Action is pinned to an exact commit, and Inno Setup to a fixed version.
+  - appimagetool and the AppImage runtime are fixed releases, checked against known checksums, so a changed or tampered download stops the build.
+  - Dependabot proposes updates as pull requests, which run the full build and install tests before anything is merged.
+- **Build jobs get read-only access to the repository.** Only the release step can write.
+
+The app itself works exactly as before.
+
 ## 1.4.1 — 2026-12-12
 
 ### Fixed
