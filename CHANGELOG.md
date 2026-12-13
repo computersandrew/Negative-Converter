@@ -3,6 +3,13 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.1 — 2026-12-12
+
+### Fixed
+- **Auto Crop no longer reaches past the scan's edge after Fix Distortion.** Straightening a bowed or keystoned scan leaves thin areas near the corners that the scan never covered. Auto Crop could reach into them, which left white wedges in the corners of some frames. Crops now stay inside the area the scan actually covers, and those areas are filled with black instead of repeating the scan's edge.
+- **Auto Crop trims the clear film between frames.** On 35 mm scans shot with a holder that shows a strip of the next frame's gap, crops used to include that strip, so frames came out a little long (e.g. 1.56:1 instead of 3:2). Auto Crop now finds the flat, bright band of bare film at each end and stops where the picture starts.
+- **Frames on a roll come out the same size.** When the frames whose edges were found outright agree on a standard film shape (1:1, 5:4, 4:3, 3:2, 2:1, 6×17 and so on), any automatic crop that is still longer than that is trimmed, but only where the extra is bare film, never into the picture. Rolls whose frames don't clearly agree are left alone, and crops you've set by hand are never changed. This also runs after Reset, re-enabling Auto Crop and straightening.
+
 ## 1.4.0 — 2026-12-12
 
 ### Added

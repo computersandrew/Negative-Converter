@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -601,9 +601,195 @@ def auto_crop(img, mode: str = "color") -> tuple:
     R0, R1 = min(r0 * 2, FH), min(r1 * 2, FH)
     C0, C1 = min(c0 * 2, FW), min(c1 * 2, FW)
     R0, R1, C0, C1 = _refine_edges(L, R0, R1, C0, C1)
+    if mode != "slide":
+        R0, R1, C0, C1 = _trim_gaps(L, R0, R1, C0, C1)
     if (R1 - R0) < FH * 0.4 or (C1 - C0) < FW * 0.4:
         return FULL
     return (C0 / FW, R0 / FH, (C1 - C0) / FW, (R1 - R0) / FH)
+
+
+def _gap_end(med, spr, edge, d, n, base):
+    """From the holder edge at `edge`, stepping by d (+1/-1): past the holder's
+    soft edge, along a band of clear film (flat, about as thin as unexposed
+    film; level judged locally, since the frame's ends read a little darker
+    before falloff correction), to a sharp step into the picture. Returns the
+    picture's first row, or None if it isn't clearly a gap: a dark sky or
+    shadow at the frame's edge must never be trimmed."""
+    lim = int(0.04 * n)
+    near = [edge + k * d for k in range(1, int(0.03 * n) + 1) if 0 <= edge + k * d < n]
+    if len(near) < 8:
+        return None
+    floor = float(np.min(spr[near]))             # film grain alone: the texture floor
+    y = edge + d
+    while 0 <= y < n and abs(y - edge) < lim and (spr[y] > 1.5 * floor or med[y] < base - 0.15):
+        y += d                                   # the holder's soft edge
+    start = y
+    if not (0 <= y + 5 * d < n) or abs(y - edge) >= lim:
+        return None
+    level = float(np.median(med[[y + k * d for k in range(5)]]))
+    if level < base - 0.10:
+        return None                              # not clear film
+    sg = float(np.median(spr[[y + k * d for k in range(5)]]))
+    while 0 <= y < n and abs(y - edge) < 0.1 * n and spr[y] < 1.7 * sg and med[y] >= base - 0.12:
+        back = [y - k * d for k in range(1, 7) if (y - k * d - start) * d >= 0]   # plateau rows only
+        ref = float(np.median(med[back])) if back else level
+        if abs(med[y] - ref) >= 0.03:
+            break                                # follows slow shading, stops at the step
+        y += d
+    level = float(np.median(med[[y - k * d for k in range(1, 6) if 0 <= y - k * d < n]]))
+    if abs(y - start) < max(4, 0.006 * n):
+        return None                              # too short to be a gap
+    far = [y + k * d for k in range(4, 17) if 0 <= y + k * d < n]
+    if len(far) < 6:
+        return None
+    pic = float(np.median(med[far]))             # the picture just past the step
+    pic_tex = float(np.median(spr[far]))
+    # a long flat band of clear film is good evidence by itself, so it needs less of a step
+    long_gap = 0.025 * n <= abs(y - start) <= 0.045 * n      # about a frame gap's width, no more
+    denser = level - pic >= (0.03 if long_gap else 0.08)      # the picture starts denser...
+    detailed = pic_tex >= (1.4 if long_gap else 1.8) * sg and level - pic >= -0.02   # ...or with detail
+    if not (denser or detailed):
+        return None                              # no clear step into the picture
+    z = y
+    while abs(z - y) < 16 and 0 <= z < n and \
+            ((denser and med[z] > pic + 0.03) or (not denser and spr[z] < 0.6 * pic_tex)):
+        z += d                                   # through the step's soft edge
+    return z
+
+
+def _trim_gaps(L, R0, R1, C0, C1):
+    """Trim the unexposed gap between frames (or a clear rebate) that Auto
+    Crop left inside the crop: a flat band of clear film between the holder
+    and a sharp step into the picture. Only ever makes the crop smaller."""
+    FH, FW = L.shape
+    inner = L[R0:R1, C0:C1]
+    if inner.size == 0:
+        return R0, R1, C0, C1
+    bright = np.percentile(inner, 99.7)
+
+    def side(prof_med, prof_spr, a, b, n):
+        base = np.percentile(prof_med[a:b], 99)
+        holder = prof_med < bright - 1.0
+        out = []
+        for edge_from, d, cur in ((a, -1, a), (b - 1, +1, b)):
+            # nearest holder line just outside this crop edge (within 10%)
+            e, k = edge_from, 0
+            while 0 <= e < n and not holder[e] and k < 0.1 * n:
+                e += d
+                k += 1
+            if not (0 <= e < n) or not holder[e]:
+                out.append(cur)
+                continue
+            first = _gap_end(prof_med, prof_spr, e, -d, n, base)
+            if first is None:
+                out.append(cur)
+            else:
+                out.append(max(cur, first) if d < 0 else min(cur, first + 1))
+        return out
+
+    cols = L[:, C0 + (C1 - C0) // 20:C1 - (C1 - C0) // 20]
+    rmed = _smooth5(np.median(cols, axis=1))
+    rspr = _smooth5(np.percentile(cols, 90, axis=1) - np.percentile(cols, 10, axis=1))
+    R0, R1 = side(rmed, rspr, R0, R1, FH)
+    rows = L[R0 + (R1 - R0) // 20:R1 - (R1 - R0) // 20, :]
+    cmed = _smooth5(np.median(rows, axis=0))
+    cspr = _smooth5(np.percentile(rows, 90, axis=0) - np.percentile(rows, 10, axis=0))
+    C0, C1 = side(cmed, cspr, C0, C1, FW)
+    return R0, R1, C0, C1
+
+
+# Picture shapes of common film formats (long side / short side): 6x6, 6x7 & 4x5,
+# 6x4.5 & half frame, 35mm & 6x9, 6x12, XPan, 6x17
+FORMAT_RATIOS = (1.0, 1.25, 4 / 3, 1.5, 2.0, 65 / 24, 17 / 6)
+
+
+def roll_frame_ratio(crops_px):
+    """The roll's picture shape (long / short side) from its frames' crops
+    [(w, h)], snapped to a standard film format, or None if the frames don't
+    clearly agree with one. Frames that still hold some gap only make the
+    ratio larger, so the low quartile is what counts."""
+    r = [max(w, h) / max(min(w, h), 1) for w, h in crops_px if min(w, h) > 0]
+    if len(r) < 3:
+        return None
+    q = float(np.percentile(r, 25))
+    best = min(FORMAT_RATIOS, key=lambda f: abs(q / f - 1))
+    if abs(q / best - 1) > 0.03:
+        return None
+    # only when frames whose edges were found outright confirm that shape: a guess
+    # could trim dark shadows that look just like clear film
+    exact = sum(abs(x / best - 1) <= 0.008 for x in r)
+    return best if exact >= max(2, 0.2 * len(r)) else None
+
+
+def fit_frame_length(img, crop, ratio):
+    """If a crop is longer than the roll's picture shape allows, trim the
+    excess where it looks like clear film (the gap between frames), from
+    whichever ends that is. Returns the new crop, or the same one when the
+    extra isn't clearly gap (then it's left alone)."""
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = crop_box(img.shape, crop)
+    w, h = x1 - x0, y1 - y0
+    along_rows = h >= w
+    long_, short = (h, w) if along_rows else (w, h)
+    target = int(round(ratio * short))
+    E = long_ - target
+    if E <= max(3, 0.012 * target):
+        return crop
+    Lc = np.log10(np.clip(img, 1e-6, None))
+    L = Lc.mean(axis=2)
+    if along_rows:
+        sub = L[y0:y1, x0 + w // 20:x1 - w // 20]
+        med, spr = np.median(sub, axis=1), np.percentile(sub, 90, axis=1) - np.percentile(sub, 10, axis=1)
+        chan = np.median(Lc[y0:y1, x0 + w // 20:x1 - w // 20], axis=1)
+    else:
+        sub = L[y0 + h // 20:y1 - h // 20, x0:x1]
+        med, spr = np.median(sub, axis=0), np.percentile(sub, 90, axis=0) - np.percentile(sub, 10, axis=0)
+        chan = np.median(Lc[y0 + h // 20:y1 - h // 20, x0:x1], axis=0)
+    med, spr = _smooth5(med), _smooth5(spr)
+    chan = np.stack([_smooth5(chan[:, k]) for k in range(chan.shape[1])], axis=1)
+    base, floor = np.percentile(med, 99), np.percentile(spr, 10)
+    gaplike = ((spr <= 1.5 * floor) & (med >= base - 0.10)).astype(np.float32)
+    cum = np.concatenate([[0.0], np.cumsum(gaplike)])
+    n = len(med)
+
+    def step(i, outside):                        # evidence of a picture edge at i
+        """Clear film outside (-1: before i, +1: after) thinner than the
+        picture inside, in any colour channel; or the inside more detailed."""
+        before, after = chan[max(0, i - 8):max(0, i - 1)], chan[i + 1:i + 8]
+        if len(before) < 3 or len(after) < 3:
+            return 0.0
+        out, inn = (before, after) if outside < 0 else (after, before)
+        dens = float(np.max(np.median(out, axis=0) - np.median(inn, axis=0)))
+        so, si = (spr[max(0, i - 8):max(0, i - 1)], spr[i + 1:i + 8]) if outside < 0 else \
+            (spr[i + 1:i + 8], spr[max(0, i - 8):max(0, i - 1)])
+        tex = math.log(max(float(np.median(si)), 1e-4) / max(float(np.median(so)), 1e-4))
+        return max(dens, 0.0) + 0.1 * max(tex, 0.0)
+    fracs = [(cum[t] + (cum[n] - cum[n - (E - t)])) / E for t in range(E + 1)]
+    top = max(fracs)
+    if top < 0.85:
+        return crop                              # the extra doesn't look like gap: keep it
+    # of the gap-like splits, take the one where the picture's edges show; with no
+    # clear edges anywhere, the most gap-like one
+    ok = [t for t in range(E + 1) if fracs[t] >= 0.85]
+    edges = {t: step(t, -1) + step(n - (E - t), +1) for t in ok}
+    t = max(ok, key=lambda t: edges[t])
+    if edges[t] < 0.03:
+        t = max(ok, key=lambda t: (fracs[t], edges[t]))
+    lo, hi = t, n - (E - t)
+    frac = fracs[t]
+    if frac < 0.85:
+        return crop                              # the extra doesn't look like gap: keep it
+    if along_rows:
+        y0, y1 = y0 + lo, y0 + hi
+    else:
+        x0, x1 = x0 + lo, x0 + hi
+    return (x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H)
+
+
+def _smooth5(v):
+    """Running median of 5 (rows of grain shouldn't decide an edge)."""
+    p = np.pad(v, 2, mode="edge")
+    return np.median(np.stack([p[i:i + len(v)] for i in range(5)]), axis=0)
 
 
 # --------------------------------------------------------------------------
@@ -933,6 +1119,59 @@ def undistort(img, D, pool=None, step=128):
         for y0 in rows:
             strip(y0)
     return out
+
+
+def scan_valid_mask(H, W, D):
+    """After correcting distortion D: 1 where the picture came from the scan,
+    0 where it falls past the scan's edge (left black). None if no correction."""
+    if not distort_active(D):
+        return None
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    sx, sy = distort_forward(xs, ys, D, H, W)
+    return ((sx >= -0.5) & (sx <= W - 0.5) & (sy >= -0.5) & (sy <= H - 0.5)).astype(np.float32)
+
+
+def keep_inside(crop, valid):
+    """Shrink a crop until it holds nothing from past the scan's edge, moving
+    whichever side touches the most of it, one pixel at a time."""
+    if valid is None:
+        return crop
+    H, W = valid.shape[:2]
+    x0, y0, x1, y1 = crop_box((H, W), crop)
+    bad = valid < 0.999
+    if not bad[y0:y1, x0:x1].any():
+        return crop
+    for _ in range(int(0.2 * (H + W))):
+        sub = bad[y0:y1, x0:x1]
+        if sub.size == 0 or not sub.any():
+            break
+        cnt = {"t": sub[0].sum(), "b": sub[-1].sum(), "l": sub[:, 0].sum(), "r": sub[:, -1].sum()}
+        side = max(cnt, key=cnt.get)
+        if cnt[side] == 0:
+            break
+        if side == "t":
+            y0 += 1
+        elif side == "b":
+            y1 -= 1
+        elif side == "l":
+            x0 += 1
+        else:
+            x1 -= 1
+        if x1 - x0 < 0.3 * W or y1 - y0 < 0.3 * H:
+            return crop                      # something's off: keep what Auto Crop said
+    return (x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H)
+
+
+def auto_crop_corrected(raw, D, p):
+    """Auto Crop on the distortion-corrected scan as it will be shown
+    (rotated, mirrored, straightened), kept clear of anything past the
+    scan's edge that the correction leaves black."""
+    geom = undistort(raw, D)
+    crop = auto_crop(straighten(orient(geom, p.rot, p.mirror), p.angle), p.mode)
+    valid = scan_valid_mask(raw.shape[0], raw.shape[1], D)
+    if valid is not None:
+        crop = keep_inside(crop, straighten(orient(valid, p.rot, p.mirror), p.angle))
+    return crop
 
 
 def remap_point(u, v, old, new, H, W):
@@ -1414,8 +1653,12 @@ def distort_close(A, B, H, W):
 def init_frame(frame: Frame, use_auto_crop: bool):
     p = frame.params
     src = geom_source(frame)
-    oriented = straighten(orient(src, p.rot, p.mirror), p.angle)
-    p.crop = auto_crop(oriented, p.mode) if use_auto_crop else FULL
+    if use_auto_crop:
+        raw = frame.raw_preview if frame.raw_preview is not None else frame.preview
+        p.crop = auto_crop_corrected(raw, frame.distort, p) if frame.distort else \
+            auto_crop(straighten(orient(src, p.rot, p.mirror), p.angle), p.mode)
+    else:
+        p.crop = FULL
     p.crop_auto = use_auto_crop
     recalc(frame)
 
@@ -1844,7 +2087,7 @@ class Loader(QThread):
                 D = self.distort.get(os.path.dirname(os.path.abspath(f.path)) + "|" + k) or self.distort.get(k)
                 D = tuple(D) if distort_active(D) else None
                 geom = undistort(raw, D)
-                crop = auto_crop(geom, mode) if D else crop_raw
+                crop = auto_crop_corrected(raw, D, Params(mode=mode)) if D else crop_raw
                 dust = detect_dust(geom, crop)
                 preview = undistort(lens_correct(raw, self.lens.get(shape_key(raw))), D)
                 # everything computed: swap it in at once (the frame may be on screen)
@@ -1865,7 +2108,7 @@ class Loader(QThread):
                             p.base_at = list(remap_point(p.base_at[0], p.base_at[1], old, D, H, W))
                     p = f.params
                     if self.use_auto_crop and p.crop_auto and D != old:
-                        p.crop = auto_crop(straighten(orient(geom, p.rot, p.mirror), p.angle), p.mode)
+                        p.crop = auto_crop_corrected(raw, D, p)
                         restored = False
                     if not restored:
                         trims = (p.c - f.auto_cmy[0], p.m - f.auto_cmy[1], p.y - f.auto_cmy[2])
@@ -2032,7 +2275,7 @@ class Reprocessor(QThread):
             self.done.emit(f, dict(
                 D=D, dust=detect_dust(geom, crop_raw),
                 preview=undistort(lens_correct(raw, self.lens.get(shape_key(raw))), D),
-                crop=auto_crop(straighten(orient(geom, p.rot, p.mirror), p.angle), p.mode),
+                crop=auto_crop_corrected(raw, D, p),
                 geom_of=(p.rot, p.mirror, p.angle, p.mode)))
         except Exception as e:  # noqa: BLE001
             self.done.emit(f, dict(error=str(e)))
@@ -4023,6 +4266,7 @@ class MainWindow(QMainWindow):
         self._learn_lens()
         if self._learn_distortion():          # frames are being redone; the roll waits for them
             return
+        self._fit_frame_sizes()
         if self.cb_roll.isChecked():
             self._roll_timer.start()
 
@@ -4172,6 +4416,7 @@ class MainWindow(QMainWindow):
         self._push_undo([f])
         f.params = Params(mode=f.params.mode)
         init_frame(f, self.cb_autocrop.isChecked())
+        self._fit_frame_sizes([f])
         self._reroll()
         self.schedule_refresh()
 
@@ -4190,6 +4435,7 @@ class MainWindow(QMainWindow):
         if f and not self.crop_mode:
             self._push_undo([f])
             init_frame(f, on)
+            self._fit_frame_sizes([f])
             self._reroll()
             self.schedule_refresh()
 
@@ -4221,6 +4467,7 @@ class MainWindow(QMainWindow):
         on) and re-read levels from the new picture area."""
         if self.cb_autocrop.isChecked() and not self.crop_mode:
             init_frame(f, True)
+            self._fit_frame_sizes([f])
         else:
             if not f.locked:
                 img = work_image(f, heal_spots=False)
@@ -4764,6 +5011,44 @@ class MainWindow(QMainWindow):
         self._reroll()
         self.schedule_refresh()
 
+    # ---------- frame size: trim leftover gap between frames ----------
+    def _fit_frame_sizes(self, only=None):
+        """Every frame on a roll is the same size. Where the roll's frames
+        agree on a standard film shape, trim automatic crops that are still
+        longer than that, but only where the extra is clear film."""
+        if not self.cb_autocrop.isChecked():
+            return
+        groups = {}
+        for f in self.frames:
+            if f.ready and f.raw_preview is not None and f.params.mode != "slide":
+                groups.setdefault(roll_key(f), []).append(f)
+        for fs in groups.values():
+            shapes = []
+            for f in fs:
+                H, W = f.preview.shape[:2]
+                if f.params.rot % 2:
+                    H, W = W, H
+                shapes.append((f.params.crop[2] * W, f.params.crop[3] * H))
+            ratio = roll_frame_ratio(shapes)
+            if ratio is None:
+                continue
+            for f in fs:
+                p = f.params
+                if (only is not None and f not in only) or not p.crop_auto or \
+                        (self.crop_mode and f is self.current()):
+                    continue
+                img = straighten(orient(geom_source(f), p.rot, p.mirror), p.angle)
+                new = fit_frame_length(img, p.crop, ratio)
+                if new != tuple(p.crop):
+                    p.crop = new
+                    if not f.locked:
+                        relevel(f)
+                    self._dirty.add(f)
+                    self._update_thumb(f)
+                    if f is self.current():
+                        self.schedule_refresh()
+        self._save_timer.start()
+
     # ---------- scan distortion ----------
     def _distort_map(self):
         """Corrections to apply: per roll where learned, else the last one
@@ -4840,7 +5125,7 @@ class MainWindow(QMainWindow):
             if r["geom_of"] == (p.rot, p.mirror, p.angle, p.mode):
                 p.crop = r["crop"]
             else:                            # you rotated it meanwhile
-                p.crop = auto_crop(straighten(orient(geom_source(f), p.rot, p.mirror), p.angle), p.mode)
+                p.crop = auto_crop_corrected(f.raw_preview, f.distort, p)
         if not f.locked:                     # locked frames keep their reading
             relevel(f)
         self._dirty.add(f)
@@ -4853,6 +5138,7 @@ class MainWindow(QMainWindow):
         if rp in self.loaders:
             self.loaders.remove(rp)
         self._full = None                    # zoom re-reads the scan with the new correction
+        self._fit_frame_sizes()
         self._save_timer.start()
         self.schedule_refresh()
         if self.cb_roll.isChecked():
