@@ -35,6 +35,7 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **C / M / Y** | Printer-style filtration, applied as a per-channel midtone curve so black and white stay neutral. C + = more cyan (less red), etc. |
 | **L / R / Mirror** | Rotate and flip. The crop follows the image. |
 | **Edit Crop** | Drag to draw, drag inside to move, aspect presets (3:2, 4:3, 5:4, 7:6, 1:1, 16:9, XPan). Apply re-reads the colour for the new crop and keeps your C/M/Y trims. |
+| **Fix Distortion** | Learns your copy setup's lens distortion (barrel / pincushion) and keystone (camera not quite square to the film) from the frame edges of each roll, and removes it from preview, crop, zoom and export. Learned per roll; on by default. |
 | **Roll Analysis** | One reading of film base and colour for the whole roll, so frames shot in the same light match. A roll = the scans in one folder with the same film type. Auto Exposure still evens out brightness per frame (turn it off for one exposure across the roll). Your C/M/Y and Density tweaks stay per frame. |
 | **Pick Film Base** | Click the clear film between frames (O) to measure the film base exactly instead of estimating it from the picture. Refuses clicks on the picture or holder. Shift+O = automatic again. |
 | **Before / After** | Hold \\ to see the frame without your edits, or V for a split view with a draggable divider. |
@@ -134,8 +135,10 @@ installers follow. Add a matching section to `CHANGELOG.md` for each release.
 
 Neither installer is code-signed, which requires a paid Apple Developer ID or a Windows
 signing certificate. So the first time:
-- **Mac:** right-click the `.pkg` → Open → Open. Or, after a block: System Settings →
-  Privacy & Security → Open Anyway.
+- **Mac:** macOS says it "could not verify" the installer. Click **Done** (not Move to
+  Trash), then open **System Settings → Privacy & Security**, scroll to **Security** and
+  click **Open Anyway** (within about an hour of the warning). Or in Terminal:
+  `xattr -d com.apple.quarantine ~/Downloads/NegativeConverter-*.pkg`.
 - **Windows:** SmartScreen → More info → Run anyway.
 - **Linux:** an AppImage needs to be marked executable first (`chmod +x`, or
   Properties → Allow executing as program). The `.deb` installs with

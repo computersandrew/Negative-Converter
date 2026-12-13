@@ -164,7 +164,7 @@ jobs:
           ---
           **Downloads** (under *Assets* below)
           - **Windows:** \`NegativeConverter-$VERSION-Windows-Setup.exe\`. Not code-signed: click *More info*, then *Run anyway*.
-          - **Mac (Apple Silicon):** \`NegativeConverter-$VERSION-macOS-arm64.pkg\`. Not code-signed: right-click the .pkg and choose *Open*.
+          - **Mac (Apple Silicon):** \`NegativeConverter-$VERSION-macOS-arm64.pkg\`. Not code-signed: if macOS says it "could not verify" the installer, click *Done*, then open *System Settings → Privacy & Security*, scroll to *Security* and click *Open Anyway*.
           - **Linux, any distro:** \`NegativeConverter-$VERSION-Linux-x86_64.AppImage\`. Make it executable (\`chmod +x\`, or Properties → Allow executing) and double-click.
           - **Ubuntu / Debian / Mint:** \`negative-converter_${VERSION}_amd64.deb\`. Install with \`sudo apt install ./negative-converter_${VERSION}_amd64.deb\`; it appears in your app menu.
           - **Fedora / RHEL / openSUSE:** \`negative-converter-$VERSION-1.x86_64.rpm\`. Install with \`sudo dnf install ./negative-converter-$VERSION-1.x86_64.rpm\`; it appears in your app menu.

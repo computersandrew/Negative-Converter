@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.3.5"
+APP_VERSION = "1.4.0"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -114,6 +114,7 @@ class Params:
     spots: list = field(default_factory=list)   # hand-healed spots [u, v, r] (raw scan coords)
     base: list | None = None  # picked film base, linear RGB of the clear rebate (None = automatic)
     base_at: list | None = None   # where it was picked [u, v] (raw scan coords), for the marker
+    crop_auto: bool = True    # crop came from Auto Crop (so it can follow geometry fixes)
 
 
 @dataclass
@@ -139,6 +140,8 @@ class Frame:
         self.skip = False
         self.error: str | None = None
         self.roll_cache = None            # (geometry key, pixel samples) for roll analysis
+        self.distort = None               # scan-distortion correction applied to preview / export
+        self.dmeas = None                 # this scan's frame-edge measurement (for learning it)
 
     @property
     def ready(self) -> bool:
@@ -763,8 +766,15 @@ def straighten_region(src, angle, box, scale=1.0, step=1):
     x0, y0, x1, y1 = box
     dx = np.arange(x0, x1, step, dtype=np.float32)[None, :] - cx
     dy = np.arange(y0, y1, step, dtype=np.float32)[:, None] - cy
-    sx = np.clip(cx + ca * dx - sa * dy, 0, W - 1.001)
-    sy = np.clip(cy + sa * dx + ca * dy, 0, H - 1.001)
+    return bilinear(src, cx + ca * dx - sa * dy, cy + sa * dx + ca * dy, scale)
+
+
+def bilinear(src, sx, sy, scale=1.0):
+    """Sample `src` at float coordinates (sx, sy) (any matching 2-D shape),
+    clamped to the image. Float32 result divided by `scale`."""
+    H, W = src.shape[:2]
+    sx = np.clip(sx, 0, W - 1.001)
+    sy = np.clip(sy, 0, H - 1.001)
     ix, iy = sx.astype(np.int32), sy.astype(np.int32)
     fx, fy = sx - ix, sy - iy
     k = np.float32(1.0 / scale)
@@ -844,6 +854,273 @@ def detect_tilt(img):
     if abs(ang) > 5:
         return None
     return round(ang, 2)
+
+
+# --------------------------------------------------------------------------
+# Scan distortion: the copy lens's barrel / pincushion and keystone from a
+# camera that isn't quite square to the film. Learned from the frame edges
+# (the film's edges and the holder's opening are straight and parallel) and
+# undone before anything else, so crop, healing and export all see straight
+# edges. Model, in coordinates normalized to the half-diagonal about the
+# image centre:  ideal q -> keystone t = q / (1 + a·qx + b·qy)
+#                       -> lens   d = t · (1 + k1·|t|²)   (k1 < 0: barrel)
+# --------------------------------------------------------------------------
+
+DISTORT_MIN = 0.0015       # below this (in the model's units) it isn't worth correcting
+
+
+def _dnorm(H, W):
+    cx, cy = (W - 1) / 2, (H - 1) / 2
+    return cx, cy, math.hypot(cx, cy)
+
+
+def distort_forward(qx, qy, D, H, W):
+    """Ideal (corrected) pixel coords -> where they are in the scan."""
+    k1, a, b = D
+    cx, cy, R = _dnorm(H, W)
+    x, y = (qx - cx) / R, (qy - cy) / R
+    w = 1 + a * x + b * y
+    tx, ty = x / w, y / w
+    f = 1 + k1 * (tx * tx + ty * ty)
+    return cx + R * tx * f, cy + R * ty * f
+
+
+def distort_inverse(px, py, D, H, W):
+    """Scan pixel coords -> ideal (corrected) coords."""
+    k1, a, b = D
+    cx, cy, R = _dnorm(H, W)
+    dx, dy = (np.asarray(px, np.float64) - cx) / R, (np.asarray(py, np.float64) - cy) / R
+    tx, ty = dx, dy
+    for _ in range(6):                       # invert the lens term (k1 is small)
+        f = 1 + k1 * (tx * tx + ty * ty)
+        tx, ty = dx / f, dy / f
+    w = 1 - a * tx - b * ty
+    return cx + R * tx / w, cy + R * ty / w
+
+
+def distort_active(D):
+    return D is not None and max(abs(D[0]), abs(D[1]) * 4, abs(D[2]) * 4) >= DISTORT_MIN
+
+
+def undistort(img, D, pool=None, step=128):
+    """The scan with distortion D removed (same size; corners that fall
+    outside the scan come out black). Works strip by strip, so a 50 MP
+    uint16 scan is fine; pass a ThreadPoolExecutor to use every core."""
+    if not distort_active(D):
+        return img
+    H, W = img.shape[:2]
+    out = np.empty_like(img)
+    xs = np.arange(W, dtype=np.float32)[None, :]
+    integer = np.issubdtype(img.dtype, np.integer)
+    top = float(np.iinfo(img.dtype).max) if integer else None
+
+    def strip(y0):
+        y1 = min(H, y0 + step)
+        ys = np.arange(y0, y1, dtype=np.float32)[:, None]
+        sx, sy = distort_forward(np.broadcast_to(xs, (y1 - y0, W)), np.broadcast_to(ys, (y1 - y0, W)),
+                                 D, H, W)
+        v = bilinear(img, sx.astype(np.float32), sy.astype(np.float32))
+        outside = (sx < -0.5) | (sx > W - 0.5) | (sy < -0.5) | (sy > H - 0.5)
+        if outside.any():                    # past the scan's edge: black, like the holder
+            v.reshape(outside.shape + (-1,))[outside] = 0
+        if integer:
+            np.clip(v + np.float32(0.5), 0, top, out=v)
+        out[y0:y1] = v.astype(img.dtype, copy=False).reshape(out[y0:y1].shape)
+    rows = range(0, H, step)
+    if pool is not None:
+        list(pool.map(strip, rows))
+    else:
+        for y0 in rows:
+            strip(y0)
+    return out
+
+
+def remap_point(u, v, old, new, H, W):
+    """A point stored in corrected, normalized coords under correction `old`,
+    re-expressed under correction `new` (spots and the film-base marker
+    follow the picture when the learned distortion changes)."""
+    x, y = u * W, v * H
+    if distort_active(old):
+        x, y = distort_forward(x, y, old, H, W)
+    if distort_active(new):
+        x, y = distort_inverse(x, y, new, H, W)
+    return float(x) / W, float(y) / H
+
+
+def _edge_points(lum, box, side, K=28, win=0.035, band=0.012):
+    """Subpixel positions of the strongest edge across one side of `box`
+    (x0, y0, x1, y1 in px) at K places along it: [(x, y, strength)]."""
+    H, W = lum.shape
+    vertical = side in ("left", "right")
+    x0, y0, x1, y1 = box
+    e = {"left": x0, "right": x1, "top": y0, "bottom": y1}[side]
+    a0, a1 = (y0, y1) if vertical else (x0, x1)
+    n_along, n_across = (H, W) if vertical else (W, H)
+    hb = max(2, int(band * n_along))
+    w = max(8, int(win * n_across))
+    lo, hi = max(2, int(e - w)), min(n_across - 2, int(e + w))
+    if hi - lo < 12:
+        return np.zeros((0, 3))
+    kern = np.array([1, 4, 6, 4, 1], np.float32) / 16
+    pts = []
+    for t in np.linspace(0.08, 0.92, K):
+        a = int(a0 + t * (a1 - a0))
+        if a - hb < 0 or a + hb > n_along:
+            continue
+        prof = lum[a - hb:a + hb, lo:hi].mean(0) if vertical else lum[lo:hi, a - hb:a + hb].mean(1)
+        g = np.abs(np.gradient(np.convolve(prof, kern, "same")))
+        g[:3] = g[-3:] = 0
+        i = int(np.argmax(g))
+        d = g[i - 1] - 2 * g[i] + g[i + 1]
+        off = 0.5 * (g[i - 1] - g[i + 1]) / d if d < 0 else 0.0
+        pos = lo + i + off
+        pts.append((pos, a, g[i]) if vertical else (a, pos, g[i]))
+    return np.array(pts, np.float64).reshape(-1, 3)
+
+
+def _clean_side(P, vertical, tol):
+    """Drop outliers (a picture edge caught instead of the frame edge) with a
+    quadratic fit; None if what's left isn't a clean edge."""
+    if len(P) < 10:
+        return None
+    along, across = (P[:, 1], P[:, 0]) if vertical else (P[:, 0], P[:, 1])
+    keep = P[:, 2] > 0.25 * np.median(P[:, 2])
+    for _ in range(3):
+        if keep.sum() < 10:
+            return None
+        c = np.polyfit(along[keep], across[keep], 2)
+        r = np.abs(across - np.polyval(c, along))
+        mad = np.median(r[keep]) + 1e-6
+        keep = keep & (r < max(tol, 3.5 * mad))
+    if keep.sum() < 10 or np.sqrt(np.mean(r[keep] ** 2)) > tol:
+        return None
+    return P[keep, :2]
+
+
+def measure_distortion(raw, crop):
+    """Edge points of a scan's frame, for fitting: {side: Nx2 points} in the
+    scan's own pixel coords, or None when no clean frame edge shows."""
+    H, W = raw.shape[:2]
+    if tuple(crop) == FULL:
+        return None
+    lum = np.log10(np.clip(raw.mean(axis=2), 1e-5, None)).astype(np.float32)
+    x0, y0 = crop[0] * W, crop[1] * H
+    box = (x0, y0, x0 + crop[2] * W, y0 + crop[3] * H)
+    tol = 0.0013 * max(H, W)
+    sides = {}
+    for side in ("left", "right", "top", "bottom"):
+        P = _clean_side(_edge_points(lum, box, side), side in ("left", "right"), tol)
+        if P is not None:
+            sides[side] = P
+    return {"shape": (H, W), "sides": sides} if len(sides) >= 2 else None
+
+
+def _nelder_mead(f, x0, step, iters=400, tol=1e-12):
+    n = len(x0)
+    pts = [np.array(x0, float)] + [np.array(x0, float) + np.eye(n)[i] * step[i] for i in range(n)]
+    vals = [f(p) for p in pts]
+    for _ in range(iters):
+        order = np.argsort(vals)
+        pts, vals = [pts[i] for i in order], [vals[i] for i in order]
+        if abs(vals[-1] - vals[0]) < tol:
+            break
+        c = np.mean(pts[:-1], axis=0)
+        xr = c + (c - pts[-1])
+        fr = f(xr)
+        if fr < vals[0]:
+            xe = c + 2 * (c - pts[-1])
+            fe = f(xe)
+            pts[-1], vals[-1] = (xe, fe) if fe < fr else (xr, fr)
+        elif fr < vals[-2]:
+            pts[-1], vals[-1] = xr, fr
+        else:
+            xc = c + 0.5 * (pts[-1] - c)
+            fc = f(xc)
+            if fc < vals[-1]:
+                pts[-1], vals[-1] = xc, fc
+            else:
+                pts = [pts[0]] + [pts[0] + 0.5 * (p - pts[0]) for p in pts[1:]]
+                vals = [vals[0]] + [f(p) for p in pts[1:]]
+    i = int(np.argmin(vals))
+    return pts[i], vals[i]
+
+
+def fit_distortion(m):
+    """The correction (k1, a, b) for one scan's frame edges: every edge
+    straight, opposite edges parallel. a (horizontal keystone) needs the top
+    and bottom edges, b (vertical keystone) the left and right; a missing
+    pair leaves its term out (None)."""
+    if not m:
+        return None
+    H, W = m["shape"]
+    tb = "top" in m["sides"] and "bottom" in m["sides"]     # a: scale varies across x
+    lr = "left" in m["sides"] and "right" in m["sides"]     # b: scale varies down y
+    longest = max(H, W)
+
+    def line_fit(x, y):
+        mx, my = x.mean(), y.mean()
+        cov = np.cov(np.vstack([x - mx, y - my]))
+        ev, evec = np.linalg.eigh(cov)
+        n = evec[:, 0]                              # normal of the best line
+        res = (x - mx) * n[0] + (y - my) * n[1]
+        return math.atan2(evec[1, 1], evec[0, 1]), res
+
+    def cost(v):
+        D = (v[0], v[1] if tb else 0.0, v[2] if lr else 0.0)
+        if abs(D[0]) > 0.25 or abs(D[1]) > 0.1 or abs(D[2]) > 0.1:
+            return 1e12
+        total, ang = 0.0, {}
+        for side, P in m["sides"].items():
+            x, y = distort_inverse(P[:, 0], P[:, 1], D, H, W)
+            th, res = line_fit(x, y)
+            total += float(np.sum(res ** 2)) / len(res)
+            ang[side] = th
+        for s1, s2 in (("left", "right"), ("top", "bottom")):
+            if s1 in ang and s2 in ang:
+                d = (ang[s1] - ang[s2] + math.pi / 2) % math.pi - math.pi / 2
+                total += (d * 0.5 * longest) ** 2
+        return total
+
+    v, c = _nelder_mead(cost, [0.0, 0.0, 0.0], [0.02, 0.01, 0.01])
+    if c > 0.25 * (0.0013 * longest) ** 2 * len(m["sides"]) * 4:
+        return None                                  # edges don't fit the model: not a frame
+    return (float(v[0]), float(v[1]) if tb else None, float(v[2]) if lr else None)
+
+
+def learn_distortion(measures):
+    """One correction for a set of scans from the same setup: the median of
+    each scan's own fit, so one odd frame can't skew it. Returns
+    (D, frames used) or (None, 0)."""
+    fits = [d for d in (fit_distortion(m) for m in measures if m) if d is not None]
+    if not fits:
+        return None, 0
+
+    def med(i):
+        vals = [f[i] for f in fits if f[i] is not None]
+        return float(np.median(vals)) if vals else 0.0
+    return (round(med(0), 5), round(med(1), 5), round(med(2), 5)), len(fits)
+
+
+def distortion_summary(D, H, W):
+    """Plain words for a correction: barrel / pincushion in % of the frame
+    height at its edges, and the keystone as an angle."""
+    if not distort_active(D):
+        return "none"
+    cx, cy, R = _dnorm(H, W)
+    # TV distortion (SMIA): height of the distorted frame at its side edges vs
+    # at its centre; + = pincushion, - = barrel
+    xs = np.array([0.0, cx, 0.0, cx])
+    ys = np.array([0.0, 0.0, H - 1.0, H - 1.0])
+    _, dy = distort_forward(xs, ys, (D[0], 0, 0), H, W)
+    A, B = dy[2] - dy[0], dy[3] - dy[1]
+    tv = (A - B) / B * 100
+    parts = []
+    if abs(tv) >= 0.05:
+        parts.append(f"{'barrel' if D[0] < 0 else 'pincushion'} {abs(tv):.1f}%")
+    ks = math.degrees(math.atan(math.hypot(D[1], D[2])))
+    if ks >= 0.05:
+        parts.append(f"keystone {ks:.2f}°")
+    return ", ".join(parts) or "slight"
 
 
 def auto_straighten_angle(img, start=0.0):
@@ -1103,11 +1380,43 @@ def render_tile(full, scale, p, lv, coef, spots, box, out_w):
     return out, (bx0 / w, by0 / h, min(ex, w) / w, min(ey, h) / h)
 
 
+def geom_source(frame):
+    """The scan as captured (no falloff fix) but with distortion removed:
+    what Auto Crop and Auto Straighten look at."""
+    src = frame.raw_preview if frame.raw_preview is not None else frame.preview
+    return undistort(src, frame.distort)
+
+
+def dkey(img):
+    """Scan size and orientation (unlike falloff, keystone isn't symmetric,
+    so portrait and landscape scans differ)."""
+    return f"{img.shape[0]}x{img.shape[1]}"
+
+
+def droll(frame):
+    """Distortion is learned per roll: the scans in one folder, of one size."""
+    return os.path.dirname(os.path.abspath(frame.path)) + "|" + dkey(frame.raw_preview)
+
+
+def distort_close(A, B, H, W):
+    """True if two corrections move no point by more than ~0.04% of the frame."""
+    if not distort_active(A) and not distort_active(B):
+        return True
+    A = A if distort_active(A) else (0.0, 0.0, 0.0)
+    B = B if distort_active(B) else (0.0, 0.0, 0.0)
+    xs = np.array([0.0, W - 1.0, 0.0, W - 1.0, (W - 1) / 2, 0.0])
+    ys = np.array([0.0, 0.0, H - 1.0, H - 1.0, 0.0, (H - 1) / 2])
+    ax, ay = distort_forward(xs, ys, A, H, W)
+    bx, by = distort_forward(xs, ys, B, H, W)
+    return float(np.hypot(ax - bx, ay - by).max()) < 0.0004 * max(H, W)
+
+
 def init_frame(frame: Frame, use_auto_crop: bool):
     p = frame.params
-    src = frame.raw_preview if frame.raw_preview is not None else frame.preview
+    src = geom_source(frame)
     oriented = straighten(orient(src, p.rot, p.mirror), p.angle)
     p.crop = auto_crop(oriented, p.mode) if use_auto_crop else FULL
+    p.crop_auto = use_auto_crop
     recalc(frame)
 
 
@@ -1448,6 +1757,7 @@ def save_sidecar(frame):
             "hi": [float(v) for v in frame.levels.hi], "lo": [float(v) for v in frame.levels.lo],
             "gain": float(frame.levels.gain)},
         "auto_cmy": list(map(float, frame.auto_cmy)), "locked": frame.locked, "skip": frame.skip,
+        "distort": list(frame.distort) if frame.distort else None,
     }
     text = json.dumps(data, indent=1)
     for target in (frame.path + SIDECAR_EXT, _sidecar_fallback(frame.path)):
@@ -1481,6 +1791,7 @@ def apply_sidecar(frame, data):
         pd["crop"] = tuple(float(v) for v in pd["crop"])
     if "spots" in pd:
         pd["spots"] = [list(map(float, sp)) for sp in pd["spots"]]
+    pd.setdefault("crop_auto", False)        # older saves: treat the crop as yours
     frame.params = Params(**pd)
     frame.skip = bool(data.get("skip", False))
     frame.locked = data.get("locked")
@@ -1501,12 +1812,13 @@ def apply_sidecar(frame, data):
 class Loader(QThread):
     loaded = Signal(object, object)          # frame, error or None
 
-    def __init__(self, frames, use_auto_crop, mode="color", lens=None):
+    def __init__(self, frames, use_auto_crop, mode="color", lens=None, distort=None):
         super().__init__()
         self.frames = frames
         self.use_auto_crop = use_auto_crop
         self.mode = mode
         self.lens = lens or {}          # "HxW" -> falloff coef to apply
+        self.distort = distort or {}    # roll ("folder|HxW") or size ("HxW") -> correction
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -1523,19 +1835,44 @@ class Loader(QThread):
         if not self._cancel.is_set():
             try:
                 raw = cached_preview(f.path)
-                f.raw_preview = raw
                 saved = load_sidecar(f.path)
                 mode = (saved or {}).get("params", {}).get("mode", self.mode)
-                crop = auto_crop(raw, mode)
-                if mode != "slide":
-                    f.env = lens_envelope(raw, crop)
-                f.dust = detect_dust(raw, crop)
-                f.preview = lens_correct(raw, self.lens.get(shape_key(raw)))
-                f.thumb_src = downscale(f.preview, THUMB_SRC_MAX)
+                crop_raw = auto_crop(raw, mode)
+                env = lens_envelope(raw, crop_raw) if mode != "slide" else None
+                dmeas = measure_distortion(raw, crop_raw)
+                k = dkey(raw)
+                D = self.distort.get(os.path.dirname(os.path.abspath(f.path)) + "|" + k) or self.distort.get(k)
+                D = tuple(D) if distort_active(D) else None
+                geom = undistort(raw, D)
+                crop = auto_crop(geom, mode) if D else crop_raw
+                dust = detect_dust(geom, crop)
+                preview = undistort(lens_correct(raw, self.lens.get(shape_key(raw))), D)
+                # everything computed: swap it in at once (the frame may be on screen)
+                f.raw_preview, f.env, f.dmeas, f.dust, f.distort = raw, env, dmeas, dust, D
+                f.preview = preview
+                f.thumb_src = downscale(preview, THUMB_SRC_MAX)
+                f.roll_cache = None
                 if saved:                       # pick up where you left off
                     f.touched = True
-                    if not apply_sidecar(f, saved):
+                    restored = apply_sidecar(f, saved)
+                    old = saved.get("distort")
+                    old = tuple(old) if old else None
+                    if old != D:                # spots were placed under another correction
+                        H, W = raw.shape[:2]
+                        p = f.params
+                        p.spots = [[*remap_point(u, v, old, D, H, W), r] for u, v, r in p.spots]
+                        if p.base_at:
+                            p.base_at = list(remap_point(p.base_at[0], p.base_at[1], old, D, H, W))
+                    p = f.params
+                    if self.use_auto_crop and p.crop_auto and D != old:
+                        p.crop = auto_crop(straighten(orient(geom, p.rot, p.mirror), p.angle), p.mode)
+                        restored = False
+                    if not restored:
+                        trims = (p.c - f.auto_cmy[0], p.m - f.auto_cmy[1], p.y - f.auto_cmy[2])
                         recalc(f)
+                        if p.mode == "color":
+                            p.c, p.m, p.y = (round(min(max(a + t, 0.5), 2.0), 2)
+                                             for a, t in zip(f.auto_cmy, trims))
                 else:
                     f.params.mode = self.mode
                     f.params.crop = crop if self.use_auto_crop else FULL
@@ -1660,6 +1997,47 @@ def resize_u16(arr, w, h):
     return buf.reshape(h, bpl // 2)[:, : w * 4].reshape(h, w, 4)[..., :3].copy()
 
 
+class Reprocessor(QThread):
+    """Recomputes loaded frames for a new distortion correction: the
+    corrected preview, dust map and automatic crop. It only computes; the
+    main thread applies the results on top of the frames' current edits, so
+    nothing you change meanwhile is lost."""
+    done = Signal(object, object)            # frame, results dict
+
+    def __init__(self, frames, dmap, lens):
+        super().__init__()
+        self.jobs = [(f, copy_params(f.params)) for f in frames]
+        self.dmap, self.lens = dmap, lens
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2, len(self.jobs)))) as pool:
+            list(pool.map(self._one, self.jobs))
+
+    def _one(self, job):
+        f, p = job
+        if self._cancel.is_set():
+            return
+        try:
+            raw = f.raw_preview
+            k = dkey(raw)
+            D = self.dmap.get(os.path.dirname(os.path.abspath(f.path)) + "|" + k) or self.dmap.get(k)
+            D = tuple(D) if distort_active(D) else None
+            geom = undistort(raw, D)
+            crop_raw = auto_crop(geom, p.mode)
+            self.done.emit(f, dict(
+                D=D, dust=detect_dust(geom, crop_raw),
+                preview=undistort(lens_correct(raw, self.lens.get(shape_key(raw))), D),
+                crop=auto_crop(straighten(orient(geom, p.rot, p.mirror), p.angle), p.mode),
+                geom_of=(p.rot, p.mirror, p.angle, p.mode)))
+        except Exception as e:  # noqa: BLE001
+            self.done.emit(f, dict(error=str(e)))
+
+
 class FullLoader(QThread):
     """Reads one frame's full-resolution scan for zooming."""
     loaded = Signal(object, object, float)      # frame, array, scale
@@ -1671,6 +2049,10 @@ class FullLoader(QThread):
     def run(self):
         try:
             arr, scale = read_array(self.frame.path, preview=False)
+            if distort_active(self.frame.distort):
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2))) as pool:
+                    arr = undistort(arr, self.frame.distort, pool)
             self.loaded.emit(self.frame, arr, float(scale))
         except Exception:  # noqa: BLE001
             self.loaded.emit(self.frame, None, 1.0)
@@ -1717,13 +2099,14 @@ class Exporter(QThread):
         count = [0]
 
         def one(i):
-            job = tuple(self.jobs[i]) + (None, [])[len(self.jobs[i]) - 3:]
-            path, p, lv, coef, spots = job[:5]
+            job = list(self.jobs[i])
+            job += [None, [], None][len(job) - 3:]
+            path, p, lv, coef, spots, D = job[:6]
             name = os.path.basename(path)
             if self._cancel.is_set():
                 return
             try:
-                done[i] = self._export_one(path, p, lv, coef, spots or [])
+                done[i] = self._export_one(path, p, lv, coef, spots or [], D)
             except Exception as e:  # noqa: BLE001
                 if not self._cancel.is_set():
                     with lock:
@@ -1768,8 +2151,9 @@ class Exporter(QThread):
         nw, _ = fit_megapixels(w, h, self.max_mp)
         return nw * 2 <= w
 
-    def _export_one(self, path, p, lv, coef, spots):
+    def _export_one(self, path, p, lv, coef, spots, D=None):
         arr, scale = self._decode(path, p)
+        arr = undistort(arr, D, getattr(self, "_strips", None))
         raw_hw = arr.shape[:2]
         arr = np.ascontiguousarray(orient(arr, p.rot, p.mirror))
         FH, FW = arr.shape[:2]
@@ -2896,6 +3280,25 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 pass
         self.settings.endGroup()
+        self.roll_distort = {}              # "folder|HxW" -> correction learned for that roll
+        self.distort = {}                   # "HxW" -> last correction learned for that scan size
+        self.settings.beginGroup("distort")
+        for k in self.settings.childKeys():
+            try:
+                v = json.loads(self.settings.value(k))
+                if isinstance(v, list) and len(v) == 3:
+                    self.distort[k] = tuple(float(x) for x in v)
+            except (TypeError, ValueError):
+                pass
+        self.settings.endGroup()
+        self.settings.beginGroup("distortroll")
+        for k in self.settings.childKeys():
+            try:
+                v = json.loads(self.settings.value(k))
+                self.roll_distort[v["roll"]] = tuple(float(x) for x in v["D"])
+            except (TypeError, ValueError, KeyError):
+                pass
+        self.settings.endGroup()
 
         self._render_timer = QTimer(self, singleShot=True, interval=10)
         self._render_timer.timeout.connect(self._refresh_now)
@@ -3165,8 +3568,14 @@ class MainWindow(QMainWindow):
                                    "normal brightness. Density still adjusts from there.")
         self.cb_autoexp.toggled.connect(self._autoexp_toggled)
         globals()["AUTO_EXPOSURE"] = self.cb_autoexp.isChecked()
+        self.cb_distort = QCheckBox("Fix Distortion")
+        self.cb_distort.setChecked(self.settings.value("distortfix", True, type=bool))
+        self.cb_distort.setToolTip("Straightens the frame edges bowed by the scanning lens (barrel or "
+                                   "pincushion) and squares up keystone from a camera that isn't quite "
+                                   "parallel to the film. Learned from the frame edges of your scans.")
+        self.cb_distort.toggled.connect(self._distort_toggled)
         g.addWidget(self.cb_autocrop, 0, 0); g.addWidget(self.cb_lens, 0, 1)
-        g.addWidget(self.cb_autoexp, 1, 0); g.addWidget(self.cb_thumbs, 1, 1)
+        g.addWidget(self.cb_autoexp, 1, 0); g.addWidget(self.cb_distort, 1, 1)
         h = QHBoxLayout()
         lab = QLabel("Dust")
         lab.setObjectName("muted")
@@ -3201,6 +3610,7 @@ class MainWindow(QMainWindow):
                                  "(O; Shift+O goes back to automatic)")
         g.addWidget(self.cb_roll, 3, 0)
         g.addWidget(self.base_btn, 3, 1)
+        g.addWidget(self.cb_thumbs, 4, 0)
         side.addWidget(p5)
 
         side.addStretch(1)
@@ -3512,6 +3922,13 @@ class MainWindow(QMainWindow):
         self._apply_mode_ui(mode)
         self.paste_btn.setEnabled(self.clipboard is not None)
         self.base_btn.setEnabled(mode != "slide")
+        if f and f.raw_preview is not None:
+            H, W = f.raw_preview.shape[:2]
+            self.cb_distort.setToolTip(
+                "Straightens frame edges bowed by the scanning lens and squares up keystone from a "
+                "camera that isn't quite parallel to the film, learned from your scans' frame edges."
+                "\n\nThis scan: " + ("corrected — " + distortion_summary(f.distort, H, W) if f.distort
+                                       else "no correction"))
         self.base_btn.setChecked(self.base_mode)
         self.base_btn.setText("Film Base ✓" if (f and p.base is not None and mode != "slide")
                               else "Pick Film Base")
@@ -3588,7 +4005,7 @@ class MainWindow(QMainWindow):
             item.setSizeHint(QSize(176, 180))
             self.thumbs.addItem(item)
         loader = Loader(new, self.cb_autocrop.isChecked(), self.default_mode,
-                        dict(self.lens) if self.cb_lens.isChecked() else {})
+                        dict(self.lens) if self.cb_lens.isChecked() else {}, self._distort_map())
         loader.loaded.connect(self._on_loaded)
         loader.finished.connect(self._loader_finished)
         self.loaders.append(loader)
@@ -3604,6 +4021,8 @@ class MainWindow(QMainWindow):
         if ld in self.loaders:
             self.loaders.remove(ld)
         self._learn_lens()
+        if self._learn_distortion():          # frames are being redone; the roll waits for them
+            return
         if self.cb_roll.isChecked():
             self._roll_timer.start()
 
@@ -3788,8 +4207,7 @@ class MainWindow(QMainWindow):
         if not f:
             return
         p = f.params
-        src = f.raw_preview if f.raw_preview is not None else f.preview
-        a = auto_straighten_angle(orient(src, p.rot, p.mirror))
+        a = auto_straighten_angle(orient(geom_source(f), p.rot, p.mirror))
         if a is None:
             self.status("No clear film edge to straighten against — use – / + (or , and .)")
             return
@@ -4331,7 +4749,7 @@ class MainWindow(QMainWindow):
             key = shape_key(f.raw_preview)
             if keys is not None and key not in keys:
                 continue
-            f.preview = lens_correct(f.raw_preview, self.lens.get(key) if on else None)
+            f.preview = undistort(lens_correct(f.raw_preview, self.lens.get(key) if on else None), f.distort)
             f.thumb_src = downscale(f.preview, THUMB_SRC_MAX)
             if f.locked:
                 pass                          # keeps the locked frame's colour reading
@@ -4345,6 +4763,107 @@ class MainWindow(QMainWindow):
             self._update_thumb(f)
         self._reroll()
         self.schedule_refresh()
+
+    # ---------- scan distortion ----------
+    def _distort_map(self):
+        """Corrections to apply: per roll where learned, else the last one
+        learned for that scan size (usually the same copy setup)."""
+        return {**self.distort, **self.roll_distort} if self.cb_distort.isChecked() else {}
+
+    def _learn_distortion(self):
+        """After a batch loads: learn the scan setup's distortion per scan size
+        from the frame edges, remember it, and redo the frames if it changed.
+        Returns True if frames are being redone."""
+        groups = {}
+        for f in self.frames:
+            if f.dmeas is not None and f.raw_preview is not None:
+                groups.setdefault(droll(f), []).append(f.dmeas)
+        msgs = []
+        for rkey, ms in groups.items():
+            D, n = learn_distortion(ms)
+            size = rkey.rsplit("|", 1)[1]
+            if D is None or (n < 2 and size in self.distort):
+                continue                     # one frame alone: trust the setup learned before
+            H, W = ms[0]["shape"]
+            if not distort_close(self.roll_distort.get(rkey), D, H, W):
+                msgs.append(f"{distortion_summary(D, H, W)} (learned from {n} frame{'s' if n != 1 else ''})")
+            self.roll_distort[rkey] = D
+            self.distort[size] = D           # the starting guess for the next roll of this size
+            self.settings.setValue(f"distort/{size}", json.dumps(list(D)))
+            import hashlib
+            self.settings.setValue("distortroll/" + hashlib.sha1(rkey.encode("utf-8")).hexdigest()[:20],
+                                   json.dumps({"roll": rkey, "D": list(D)}))
+        if self.cb_distort.isChecked() and self._apply_distortion():
+            self.status("Correcting scan distortion: " + ("; ".join(msgs) or "updated"), 10000)
+            return True
+        return False
+
+    def _apply_distortion(self):
+        """Redo the frames whose distortion correction should change (in the
+        background: same as loading, from the cached previews)."""
+        dmap = self._distort_map()
+        todo = []
+        for f in self.frames:
+            if not f.ready or f.raw_preview is None:
+                continue
+            want = dmap.get(droll(f)) or dmap.get(dkey(f.raw_preview))
+            want = tuple(want) if distort_active(want) else None
+            if want is None and f.distort is None:
+                continue
+            if want is None or f.distort is None or \
+                    not distort_close(want, f.distort, *f.raw_preview.shape[:2]):
+                todo.append(f)
+        if not todo:
+            return False
+        if self.crop_mode:
+            self.cancel_crop()
+        rp = Reprocessor(todo, dmap, dict(self.lens) if self.cb_lens.isChecked() else {})
+        rp.done.connect(self._reprocessed)
+        rp.finished.connect(self._reprocess_finished)
+        self.loaders.append(rp)              # counts as loading (and is stopped on quit)
+        rp.start()
+        return True
+
+    def _reprocessed(self, f, r):
+        """Apply a frame's new distortion correction on top of its current edits."""
+        if f not in self.frames or "error" in r or f.raw_preview is None:
+            return
+        H, W = f.raw_preview.shape[:2]
+        p, old, D = f.params, f.distort, r["D"]
+        p.spots = [[*remap_point(u, v, old, D, H, W), rad] for u, v, rad in p.spots]
+        if p.base_at:
+            p.base_at = list(remap_point(p.base_at[0], p.base_at[1], old, D, H, W))
+        f.distort, f.dust, f.preview = D, r["dust"], r["preview"]
+        f.thumb_src = downscale(f.preview, THUMB_SRC_MAX)
+        f.roll_cache = None
+        if self.cb_autocrop.isChecked() and p.crop_auto and not (self.crop_mode and f is self.current()):
+            if r["geom_of"] == (p.rot, p.mirror, p.angle, p.mode):
+                p.crop = r["crop"]
+            else:                            # you rotated it meanwhile
+                p.crop = auto_crop(straighten(orient(geom_source(f), p.rot, p.mirror), p.angle), p.mode)
+        if not f.locked:                     # locked frames keep their reading
+            relevel(f)
+        self._dirty.add(f)
+        self._update_thumb(f)
+        if f is self.current():
+            self.schedule_refresh()
+
+    def _reprocess_finished(self):
+        rp = self.sender()
+        if rp in self.loaders:
+            self.loaders.remove(rp)
+        self._full = None                    # zoom re-reads the scan with the new correction
+        self._save_timer.start()
+        self.schedule_refresh()
+        if self.cb_roll.isChecked():
+            self._roll_timer.start()
+
+    def _distort_toggled(self, on):
+        self.settings.setValue("distortfix", on)
+        if self._apply_distortion():
+            self.status("Scan distortion correction " + ("on" if on else "off") + " — redoing the frames…", 6000)
+        elif on and not self.distort:
+            self.status("Distortion will be learned from the frame edges once scans are loaded", 8000)
 
     def _lens_toggled(self, on):
         self.settings.setValue("lensfix", on)
@@ -4470,6 +4989,7 @@ class MainWindow(QMainWindow):
                 changed = True
             if o["crop"]:
                 p.crop = sp.crop
+                p.crop_auto = False
                 changed = True
             if (o["film"] or o["lock"]) and p.mode != sp.mode:
                 p.mode = sp.mode
@@ -4620,6 +5140,7 @@ class MainWindow(QMainWindow):
         else:
             self._push_undo([f])
             f.params.crop = self.view.crop
+            f.params.crop_auto = False
             self._end_crop()
             relevel(f)
             self._reroll()
@@ -4661,7 +5182,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         d, opts, open_after = dlg.dest, dlg.options(), dlg.open_after.isChecked()
-        jobs = [(f.path, copy_params(f.params), f.levels, self._lens_for(f), active_spots(f))
+        jobs = [(f.path, copy_params(f.params), f.levels, self._lens_for(f), active_spots(f), f.distort)
                 for f in frames]
         prog = QProgressDialog("Exporting…", "Cancel", 0, len(jobs), self)
         prog.setWindowTitle("Export")
@@ -4882,6 +5403,21 @@ def smoke_test(app):
             title="Smoke", subtitle="", cols=4, page="a4", landscape=True, background="white",
             labels=True, names=False, fmt="jpg", accent=RPI_RED))
         assert all(os.path.getsize(x) > 10_000 for x in sheets), sheets
+        # scan distortion: warp a clean synthetic frame by a known amount, learn it back
+        Ht, Wt = 600, 900
+        ideal = np.full((Ht, Wt, 3), 0.02, np.float32)
+        ideal[60:Ht - 60, 70:Wt - 70] = (0.7, 0.45, 0.3)
+        truth = (0.03, 0.004, -0.006)
+        yy, xx = np.mgrid[0:Ht, 0:Wt].astype(np.float32)
+        ix, iy = distort_inverse(xx, yy, truth, Ht, Wt)
+        warped = bilinear(ideal, ix.astype(np.float32), iy.astype(np.float32))
+        near = (75 / Wt, 65 / Ht, (Wt - 150) / Wt, (Ht - 130) / Ht)   # roughly where the frame is
+        learned, nfit = learn_distortion([measure_distortion(warped, near)])
+        assert learned and nfit == 1 and all(abs(x - t) < 0.006 for x, t in zip(learned, truth)), learned
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(2) as pool:
+            fixed = undistort((warped * 65535).astype(np.uint16), learned, pool)
+        assert fixed.dtype == np.uint16 and fixed.shape == warped.shape
         import certifi
         assert os.path.exists(certifi.where()), "certifi CA bundle missing"
         upd = UpdateChecker()
@@ -4897,7 +5433,7 @@ def smoke_test(app):
                else f"update check unavailable ({got.get('err', 'timeout')})")
         print(f"smoke test ok: {APP_NAME} {APP_VERSION}, Qt {qVersion()}, "
               f"numpy {np.__version__}, exported {os.path.basename(res['d'][0])}, "
-              f"roll + base ok, contact sheets {len(sheets)}, {net}")
+              f"roll + base ok, contact sheets {len(sheets)}, distortion {learned} (truth {truth}), {net}")
         w.close()
         return 0
     except Exception as e:  # noqa: BLE001

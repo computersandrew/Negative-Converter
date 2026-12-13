@@ -3,6 +3,19 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.0 — 2026-12-12
+
+### Added
+- **Fix Distortion** (checkbox under Fix Lens Falloff, on by default). Learns the copy setup's geometry from the frame edges of every roll and removes it before anything else, so crop, healing, zoom and export all see straight edges:
+  - the scanning lens's **barrel or pincushion** distortion, which bows straight edges and lines near the frame's sides;
+  - **keystone** from a camera that isn't quite parallel to the film, which makes opposite edges lean toward each other.
+
+  The film's edges and the holder's opening are straight and parallel, so each scan's frame edges are measured at 28 points per side (to a fraction of a pixel), and the correction that makes them straight and parallel is fitted. Each roll (the scans in one folder) uses the median over its frames, so an odd frame can't skew it. Two rolls open at once each keep their own correction, each roll's correction is remembered, and the last one learned is the starting guess for a new roll of the same size. Frames are redone in the background when the correction is first learned or changes. Automatic crops follow the new edges, and your heal spots and film-base pick move with the picture, so nothing lands in the wrong place. Hover over the checkbox to see what was corrected on the current scan, e.g. "pincushion 1.3%, keystone 0.52°".
+- The self-test that every build runs now also warps a synthetic frame by a known amount and checks the fit recovers it.
+
+### Fixed
+- The release notes' Mac instructions said to right-click the .pkg and choose Open, which recent macOS no longer allows. They now point to System Settings → Privacy & Security → Open Anyway.
+
 ## 1.3.5 — 2026-12-12
 
 ### Added
