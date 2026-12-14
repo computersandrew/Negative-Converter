@@ -31,8 +31,8 @@ from PySide6.QtCore import QEvent, QItemSelectionModel, QMarginsF, QPointF, QRec
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QTextBrowser, QMenu,
-                               QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QSlider,
+                               QButtonGroup, QFileDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLineEdit,
                                QListView, QListWidget, QListWidgetItem, QRadioButton, QScrollArea, QTabBar,
                                QMainWindow, QMessageBox, QProgressDialog,
                                QPushButton, QSizePolicy, QVBoxLayout, QWidget,
@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -2335,14 +2335,32 @@ class TileWorker(QThread):
             self.done.emit(req, frame, None, box)
 
 
+# Export sizes: one click each, several at once go into their own subfolders.
+EXPORT_TIERS = (
+    # key, button label, quality, max megapixels (0 = full size), subfolder, what it's for
+    ("standard", "Standard", 85, 12.0, "Standard", "12 MP JPEG · about 5 MB · sharing, web"),
+    ("large", "Large", 92, 24.0, "Large", "24 MP JPEG · about 20 MB · prints"),
+    ("full", "Full res", 92, 0.0, "Full res", "Full size · JPEG about 35 MB, 16-bit TIFF about 250 MB"),
+)
+
+
+def export_tiers(keys, full_fmt="jpg"):
+    """The export settings for the chosen sizes (keys from EXPORT_TIERS)."""
+    chosen = [t for t in EXPORT_TIERS if t[0] in keys] or [EXPORT_TIERS[0]]
+    sub = len(chosen) > 1
+    return [dict(key=k, fmt=full_fmt if k == "full" else "jpg", quality=q, max_mp=mp,
+                 sub=folder if sub else None) for k, _, q, mp, folder, _ in chosen]
+
+
 class Exporter(QThread):
     progress = Signal(int, str)
     finished_all = Signal(list, list)
 
-    def __init__(self, jobs, outdir, fmt="jpg", quality=92, max_mp=0.0, info=None):
+    def __init__(self, jobs, outdir, fmt="jpg", quality=92, max_mp=0.0, info=None, tiers=None):
         super().__init__()
-        self.jobs, self.outdir, self.fmt = jobs, outdir, fmt
-        self.quality, self.max_mp = int(quality), float(max_mp)
+        self.jobs, self.outdir = jobs, outdir
+        # each output for every image; one scan decode serves them all
+        self.tiers = tiers or [dict(fmt=fmt, quality=int(quality), max_mp=float(max_mp), sub=None)]
         self.info = info or {}
         self._cancel = threading.Event()
 
@@ -2399,7 +2417,8 @@ class Exporter(QThread):
         return arr, scale
 
     def _can_halve(self, path, p):
-        if not self.max_mp or os.path.splitext(path)[1].lower() not in RAW_EXTS or rawpy is None:
+        caps = [t["max_mp"] for t in self.tiers]
+        if not all(caps) or os.path.splitext(path)[1].lower() not in RAW_EXTS or rawpy is None:
             return False
         try:
             with rawpy.imread(path) as raw:
@@ -2411,7 +2430,7 @@ class Exporter(QThread):
         if p.rot % 2:
             H, W = W, H
         w, h = int(W * p.crop[2]), int(H * p.crop[3])
-        nw, _ = fit_megapixels(w, h, self.max_mp)
+        nw, _ = fit_megapixels(w, h, max(caps))
         return nw * 2 <= w
 
     def _export_one(self, path, p, lv, coef, spots, D=None, out_stem=None):
@@ -2451,9 +2470,10 @@ class Exporter(QThread):
                 tx0, ty0, tx1, ty1 = box
                 patches.append((bx0 + tx0, by0 + ty0, reg[ty0:ty1, tx0:tx1].copy()))
 
-        bits = 16 if self.fmt == "tif" else 8
-        dtype, maxv = (np.uint16, 65535) if bits == 16 else (np.uint8, 255)
-        out = np.empty((h, w, 3), dtype)
+        want16 = any(t["fmt"] == "tif" for t in self.tiers)
+        want8 = any(t["fmt"] != "tif" for t in self.tiers)
+        out16 = np.empty((h, w, 3), np.uint16) if want16 else None
+        out8 = np.empty((h, w, 3), np.uint8) if want8 else None
         step = 128
 
         def strip(r0):
@@ -2467,9 +2487,12 @@ class Exporter(QThread):
                 if a < b:
                     chunk[a - r0:b - r0, px:px + pw] = patch[a - py:b - py, :w - px]
             y = render(chunk, lv, p)
-            y *= np.float32(maxv)
-            y += np.float32(0.5)
-            out[r0:r1] = y.astype(dtype)
+            if out8 is not None:
+                out8[r0:r1] = (y * np.float32(255) + np.float32(0.5)).astype(np.uint8)
+            if out16 is not None:
+                y *= np.float32(65535)
+                y += np.float32(0.5)
+                out16[r0:r1] = y.astype(np.uint16)
 
         pool = getattr(self, "_strips", None)
         if pool is not None:
@@ -2481,36 +2504,47 @@ class Exporter(QThread):
             raise RuntimeError("cancelled")
         arr = None                       # free the full-size scan before resizing / saving
 
-        nw, nh = fit_megapixels(w, h, self.max_mp)
         meta = export_meta(path, self.info)
-        stem = os.path.splitext(os.path.basename(path))[0]
-        if bits == 16:
-            if (nw, nh) != (w, h):
-                out = resize_u16(out, nw, nh)
-            dest = out_stem + ".tif" if out_stem else unique_path(os.path.join(self.outdir, stem + ".tif"))
-            save_tiff(dest, out, meta)
-        else:
-            if (nw, nh) != (w, h):
-                q = to_qimage(out).scaled(nw, nh, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                          Qt.TransformationMode.SmoothTransformation)
-                q = q.convertToFormat(QImage.Format.Format_RGB888)
-                bpl = q.bytesPerLine()
-                out = np.frombuffer(q.constBits(), np.uint8, count=bpl * nh).reshape(nh, bpl)[:, :nw * 3] \
-                        .reshape(nh, nw, 3).copy()
-            dest = out_stem + ".jpg" if out_stem else unique_path(os.path.join(self.outdir, stem + ".jpg"))
-            if not save_jpeg(dest, out, self.quality, meta):
-                raise RuntimeError("could not write JPEG")
-        return dest
+        stem = out_stem or os.path.splitext(os.path.basename(path))[0]
+        first = None
+        for t in self.tiers:
+            if self._cancel.is_set():
+                raise RuntimeError("cancelled")
+            folder = os.path.join(self.outdir, t["sub"]) if t.get("sub") else self.outdir
+            os.makedirs(folder, exist_ok=True)
+            nw, nh = fit_megapixels(w, h, t["max_mp"])
+            ext = ".tif" if t["fmt"] == "tif" else ".jpg"
+            # a fixed name (auto-export) overwrites that image's own earlier file
+            dest = os.path.join(folder, stem + ext) if out_stem else \
+                unique_path(os.path.join(folder, stem + ext))
+            if t["fmt"] == "tif":
+                img = resize_u16(out16, nw, nh) if (nw, nh) != (w, h) else out16
+                save_tiff(dest, img, meta)
+            else:
+                img = out8
+                if (nw, nh) != (w, h):
+                    q = to_qimage(out8).scaled(nw, nh, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                               Qt.TransformationMode.SmoothTransformation)
+                    q = q.convertToFormat(QImage.Format.Format_RGB888)
+                    bpl = q.bytesPerLine()
+                    img = np.frombuffer(q.constBits(), np.uint8, count=bpl * nh) \
+                        .reshape(nh, bpl)[:, :nw * 3].reshape(nh, nw, 3).copy()
+                if not save_jpeg(dest, img, t["quality"], meta):
+                    raise RuntimeError("could not write JPEG")
+            img = None
+            first = first or dest
+        return first
 
 
 class ExportDialog(QDialog):
-    """Format, JPEG quality, megapixel cap and the new output folder."""
+    """Sizes (Standard / Large / Full res, one or several), metadata and the
+    new output folder."""
 
     def __init__(self, parent, count, default_parent, settings, auto=False):
         super().__init__(parent)
         self.settings = settings
         self.setWindowTitle("Auto-Export" if auto else "Export")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(600)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(14)
@@ -2528,73 +2562,89 @@ class ExportDialog(QDialog):
         g.setVerticalSpacing(12)
         lay.addLayout(g)
 
-        g.addWidget(self._lab("Format"), 0, 0)
-        self.fmt = QComboBox()
-        self.fmt.addItem("JPEG", "jpg")
-        self.fmt.addItem("TIFF 16-bit", "tif")
-        self.fmt.setCurrentIndex(max(0, self.fmt.findData(settings.value("exp_fmt", "jpg"))))
-        g.addWidget(self.fmt, 0, 1, 1, 2)
+        # sizes: click one or several
+        g.addWidget(self._lab("Size"), 0, 0, Qt.AlignmentFlag.AlignTop)
+        saved = settings.value("exp_tiers", None)
+        if saved is None:                          # carry over the old size setting
+            mp = settings.value("exp_mp", 0.0, type=float)
+            saved = "full" if not mp else "standard" if mp <= 14 else "large"
+        keys = set(str(saved).split(","))
+        sizes, caps = QHBoxLayout(), QHBoxLayout()
+        sizes.setSpacing(8)
+        caps.setSpacing(8)
+        self.tier_btns, self.tier_caps = {}, {}
+        for i, (key, label, q, mp, _, what) in enumerate(EXPORT_TIERS):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setChecked(key in keys)
+            b.setToolTip(what)
+            b.toggled.connect(lambda on, k=key: self._tier_toggled(k, on))
+            cap = QLabel()
+            cap.setObjectName("muted")
+            cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tier_btns[key], self.tier_caps[key] = b, cap
+            sizes.addWidget(b, 1)
+            caps.addWidget(cap, 1)
+        if not any(b.isChecked() for b in self.tier_btns.values()):
+            self.tier_btns["standard"].setChecked(True)
+        g.addLayout(sizes, 0, 1, 1, 2)
+        g.addLayout(caps, 1, 1, 1, 2)
 
-        g.addWidget(self._lab("Quality"), 1, 0)
-        self.quality = QSlider(Qt.Orientation.Horizontal)
-        self.quality.setRange(1, 100)
-        self.quality.setValue(settings.value("exp_quality", 92, type=int))
-        self.q_label = QLabel()
-        self.q_label.setFixedWidth(40)
-        self.q_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.quality.valueChanged.connect(lambda v: self.q_label.setText(str(v)))
-        self.q_label.setText(str(self.quality.value()))
-        g.addWidget(self.quality, 1, 1)
-        g.addWidget(self.q_label, 1, 2)
+        g.addWidget(self._lab("Full res as"), 2, 0)
+        fr = QHBoxLayout()
+        fr.setSpacing(8)
+        self.full_jpg = QPushButton("JPEG")
+        self.full_tif = QPushButton("TIFF 16-bit")
+        self._full_group = QButtonGroup(self)
+        for b in (self.full_jpg, self.full_tif):
+            b.setCheckable(True)
+            self._full_group.addButton(b)
+            fr.addWidget(b, 1)
+        (self.full_tif if settings.value("exp_fullfmt", settings.value("exp_fmt", "jpg")) == "tif"
+         else self.full_jpg).setChecked(True)
+        self._full_group.buttonToggled.connect(lambda *_: self._sizes_changed())
+        fr.addStretch(1)
+        g.addLayout(fr, 2, 1, 1, 2)
 
-        g.addWidget(self._lab("Max size"), 2, 0)
-        self.mp = QDoubleSpinBox()
-        self.mp.setRange(0.0, 400.0)
-        self.mp.setDecimals(1)
-        self.mp.setSingleStep(1.0)
-        self.mp.setSuffix(" MP")
-        self.mp.setSpecialValueText("Full resolution")
-        self.mp.setValue(settings.value("exp_mp", 0.0, type=float))
-        g.addWidget(self.mp, 2, 1)
-        hint = QLabel("0 = full")
-        hint.setObjectName("muted")
-        g.addWidget(hint, 2, 2)
+        self.size_note = QLabel()
+        self.size_note.setObjectName("muted")
+        self.size_note.setWordWrap(True)
+        g.addWidget(self.size_note, 3, 1, 1, 2)
 
-        g.addWidget(self._lab("Save in"), 3, 0)
+        g.addWidget(self._lab("Save in"), 4, 0)
         self.parent_dir = QLineEdit(settings.value("exp_parent", default_parent))
-        g.addWidget(self.parent_dir, 3, 1)
+        g.addWidget(self.parent_dir, 4, 1)
         browse = button("Choose…", self._browse)
-        g.addWidget(browse, 3, 2)
+        g.addWidget(browse, 4, 2)
 
-        g.addWidget(self._lab("New folder"), 4, 0)
+        g.addWidget(self._lab("New folder"), 5, 0)
         self.folder = QLineEdit(f"Converted {datetime.now():%Y-%m-%d %H%M}")
-        g.addWidget(self.folder, 4, 1, 1, 2)
+        g.addWidget(self.folder, 5, 1, 1, 2)
 
-        g.addWidget(self._lab("Film stock"), 5, 0)
+        g.addWidget(self._lab("Film stock"), 6, 0)
         self.film = QLineEdit(settings.value("exp_film", ""))
         self.film.setPlaceholderText("e.g. Kodak Portra 400")
-        g.addWidget(self.film, 5, 1, 1, 2)
-        g.addWidget(self._lab("Camera"), 6, 0)
+        g.addWidget(self.film, 6, 1, 1, 2)
+        g.addWidget(self._lab("Camera"), 7, 0)
         self.camera = QLineEdit(settings.value("exp_camera", ""))
         self.camera.setPlaceholderText("e.g. Pentax K1000")
-        g.addWidget(self.camera, 6, 1, 1, 2)
-        g.addWidget(self._lab("Photographer"), 7, 0)
+        g.addWidget(self.camera, 7, 1, 1, 2)
+        g.addWidget(self._lab("Photographer"), 8, 0)
         self.artist = QLineEdit(settings.value("exp_artist", ""))
         self.artist.setPlaceholderText("optional")
-        g.addWidget(self.artist, 7, 1, 1, 2)
+        g.addWidget(self.artist, 8, 1, 1, 2)
         note = QLabel("Saved into every file with the sRGB colour profile and the scan's date.")
         note.setObjectName("muted")
         note.setWordWrap(True)
-        g.addWidget(note, 8, 1, 1, 2)
+        g.addWidget(note, 9, 1, 1, 2)
 
         self.open_after = QCheckBox("Open folder when done")
         self.open_after.setChecked(settings.value("exp_open", True, type=bool))
-        g.addWidget(self.open_after, 9, 1, 1, 2)
+        g.addWidget(self.open_after, 10, 1, 1, 2)
         self.open_after.setVisible(not auto)
         g.setColumnStretch(1, 1)
 
-        self.fmt.currentIndexChanged.connect(self._fmt_changed)
-        self._fmt_changed()
+        self._sizes_changed()
 
         row = QHBoxLayout()
         row.addStretch(1)
@@ -2615,10 +2665,30 @@ class ExportDialog(QDialog):
         lab.setObjectName("muted")
         return lab
 
-    def _fmt_changed(self):
-        jpg = self.fmt.currentData() == "jpg"
-        self.quality.setEnabled(jpg)
-        self.q_label.setEnabled(jpg)
+    def _tier_toggled(self, key, on):
+        if not on and not any(b.isChecked() for b in self.tier_btns.values()):
+            self.tier_btns[key].setChecked(True)   # always at least one size
+            return
+        self._sizes_changed()
+
+    def tier_keys(self):
+        return [k for k, *_ in EXPORT_TIERS if self.tier_btns[k].isChecked()]
+
+    def full_fmt(self):
+        return "tif" if self.full_tif.isChecked() else "jpg"
+
+    def _sizes_changed(self):
+        keys = self.tier_keys()
+        full = "full" in keys
+        self.full_jpg.setEnabled(full)
+        self.full_tif.setEnabled(full)
+        tif = self.full_fmt() == "tif"
+        self.tier_caps["standard"].setText("12 MP JPEG · ~5 MB")
+        self.tier_caps["large"].setText("24 MP JPEG · ~20 MB")
+        self.tier_caps["full"].setText("16-bit TIFF · ~250 MB" if tif else "Full JPEG · ~35 MB")
+        self.size_note.setText(
+            ("Each size goes into its own subfolder. " if len(keys) > 1 else "") +
+            "File sizes are typical for a 35 mm camera scan.")
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Save exports in", self.parent_dir.text())
@@ -2644,9 +2714,8 @@ class ExportDialog(QDialog):
             return
         self.dest = dest
         s = self.settings
-        s.setValue("exp_fmt", self.fmt.currentData())
-        s.setValue("exp_quality", self.quality.value())
-        s.setValue("exp_mp", self.mp.value())
+        s.setValue("exp_tiers", ",".join(self.tier_keys()))
+        s.setValue("exp_fullfmt", self.full_fmt())
         s.setValue("exp_parent", parent)
         if not self._auto:
             s.setValue("exp_open", self.open_after.isChecked())
@@ -2656,8 +2725,7 @@ class ExportDialog(QDialog):
         super().accept()
 
     def options(self):
-        return dict(fmt=self.fmt.currentData(), quality=self.quality.value(),
-                    max_mp=self.mp.value(),
+        return dict(tiers=export_tiers(self.tier_keys(), self.full_fmt()),
                     info=dict(film=self.film.text().strip(), camera=self.camera.text().strip(),
                               artist=self.artist.text().strip()))
 
@@ -4741,16 +4809,17 @@ class MainWindow(QMainWindow):
                 todo.append((f, sig))
         if not todo:
             return
-        ext = ".tif" if a["opts"]["fmt"] == "tif" else ".jpg"
+        outs = [(os.path.join(a["dest"], t["sub"]) if t.get("sub") else a["dest"],
+                 ".tif" if t["fmt"] == "tif" else ".jpg") for t in a["opts"]["tiers"]]
         jobs = []
         for f, _ in todo:
             out = self._auto_out.get(f)
             if out is None:                  # a name of its own, kept for re-exports
                 stem = os.path.splitext(os.path.basename(f.path))[0]
-                out, n = os.path.join(a["dest"], stem), 2
+                out, n = stem, 2
                 taken = set(self._auto_out.values())
-                while out in taken or os.path.exists(out + ext):
-                    out, n = os.path.join(a["dest"], f"{stem} {n}"), n + 1
+                while out in taken or any(os.path.exists(os.path.join(d, out + e)) for d, e in outs):
+                    out, n = f"{stem} {n}", n + 1
                 self._auto_out[f] = out
             jobs.append((f.path, copy_params(f.params), f.levels, self._lens_for(f),
                          active_spots(f), f.distort, out))

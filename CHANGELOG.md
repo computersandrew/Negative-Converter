@@ -3,6 +3,17 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.6 — 2026-12-14
+
+### Changed
+- **Export sizes are buttons now, instead of the quality slider and megapixel box.** Click one or more sizes:
+  - **Standard:** 12 MP JPEG at quality 85, about 5 MB. For sharing, the web, and a lab's everyday orders.
+  - **Large:** 24 MP JPEG at quality 92, about 20 MB. For prints.
+  - **Full res:** full size, as a JPEG at quality 92 (about 35 MB) or a 16-bit TIFF (about 250 MB) for further editing. You choose JPEG or TIFF with the buttons below it.
+- **Several sizes in one pass.** Select more than one and each goes into its own subfolder (Standard / Large / Full res). The scan is decoded and converted once for all of them, so three sizes take about as long as one.
+- **Auto-export while watching a folder uses the same buttons,** so a tethered session can produce Standard and Large together.
+- **Your last choice is remembered.** The first time, it's picked from your old setting: no megapixel cap → Full res, about 12 MP or less → Standard, otherwise Large.
+
 ## 1.4.5 — 2026-12-13
 
 ### Changed

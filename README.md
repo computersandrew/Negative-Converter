@@ -48,7 +48,12 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **Undo / Redo** | Every adjustment, paste and lock can be undone (Ctrl/Cmd+Z, redo Ctrl/Cmd+Shift+Z). Holding a key counts as one step. |
 | **Skip Image** | Marks the frame "SKIP" and leaves it out of Export All. |
 | **Reset Settings / Reset All** | Puts images back to how they first opened: tone, colour, look, crop, rotation, straightening, dust spots and film-base picks. **Reset Settings** does the selected thumbnails (or the current image); **Reset All** does every image, after asking. Film type and Skip marks are kept, the scans themselves are never touched, and either is one undo step. |
-| **Export Selection / Export All** | Opens the export dialog: JPEG (quality slider 1–100) or 16-bit TIFF, an optional **max megapixels** cap (0 = full resolution, aspect ratio kept), and where to save. Every export goes into a **new folder** (default “Converted YYYY-MM-DD HHMM”, next to your scans) that never overwrites an existing one, and it can open when done. Shift/Cmd-click thumbnails to export several at once. The dialog remembers your last settings. Exports embed the **sRGB colour profile** and EXIF: the scan's date, plus the **film stock, camera and photographer** you type in the dialog (remembered between exports). |
+| **Export Selection / Export All** | Opens the export dialog. Click one or more sizes:
+  - **Standard:** 12 MP JPEG at quality 85, about 5 MB. For sharing and the web.
+  - **Large:** 24 MP JPEG at quality 92, about 20 MB. For prints.
+  - **Full res:** full size, as a JPEG at quality 92 (about 35 MB) or a 16-bit TIFF (about 250 MB) for further editing.
+
+  File sizes are typical for a 35 mm camera scan. Pick several and each size goes into its own subfolder (Standard / Large / Full res). They all come from a single decode of the scan, so extra sizes add little time. Also choose where to save. Every export goes into a **new folder** (default “Converted YYYY-MM-DD HHMM”, next to your scans) that never overwrites an existing one, and it can open when done. Shift/Cmd-click thumbnails to export several at once. The dialog remembers your last settings. Exports embed the **sRGB colour profile** and EXIF: the scan's date, plus the **film stock, camera and photographer** you type in the dialog (remembered between exports). |
 
 Settings are per frame, so B&W and colour can sit in the same batch
 (use the **Black & White** tab for B&W negatives).
@@ -201,7 +206,8 @@ with the same numbers, processed in strips to keep memory low.
   system cache folder (`~/Library/Caches/RPI Photo Club/...` on a Mac,
   `%LOCALAPPDATA%\RPI Photo Club\...\cache` on Windows), capped at 2 GB, so
   reopening a roll skips the RAW decode. Deleting that folder is always safe.
-  Exports convert in strips across all CPU cores; with a megapixel cap of a
-  quarter of the scan or less, RAWs decode at half size.
+  Exports convert in strips across all CPU cores. When every chosen size is
+  a quarter of the scan or less (Standard on a big scan), RAWs decode at half
+  size.
 - The first launch of the unsigned Mac app can take a while because macOS
   scans the whole app once; later launches are quick.
