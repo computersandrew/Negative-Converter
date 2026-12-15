@@ -2,6 +2,11 @@ name: Build installers
 
 on:
   push:
+    # The user manual (docs/) and README don't change the app: pushing only
+    # those skips the build. attach-manual.yml adds a new manual to the release.
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
   workflow_dispatch:
 
 # Jobs get read-only access to the repo unless they ask for more (only the
@@ -173,9 +178,17 @@ jobs:
           - **Ubuntu / Debian / Mint:** \`negative-converter_${VERSION}_amd64.deb\`. Install with \`sudo apt install ./negative-converter_${VERSION}_amd64.deb\`; it appears in your app menu.
           - **Fedora / RHEL / openSUSE:** \`negative-converter-$VERSION-1.x86_64.rpm\`. Install with \`sudo dnf install ./negative-converter-$VERSION-1.x86_64.rpm\`; it appears in your app menu.
           NOTES
+          # this version's user manual, if there is one in docs/
+          MANUAL="Negative-Converter-$VERSION-Manual.pdf"
+          EXTRA=()
+          if [ -f "docs/$MANUAL" ]; then
+            cp "docs/$MANUAL" dist/
+            EXTRA=("dist/$MANUAL")
+            echo "- **User manual (PDF):** \`$MANUAL\`, every feature explained, with screenshots." >> notes.md
+          fi
           ls -la dist
           # checksums, so anyone can confirm their download is the one built here
-          (cd dist && sha256sum *.exe *.pkg *.AppImage *.deb *.rpm > SHA256SUMS.txt)
+          (cd dist && sha256sum *.exe *.pkg *.AppImage *.deb *.rpm $(ls *.pdf 2>/dev/null) > SHA256SUMS.txt)
           {
             echo
             echo "**Check your download** (optional): its SHA-256 should match the one below."
@@ -186,9 +199,9 @@ jobs:
             echo '```'
           } >> notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.exe dist/*.pkg dist/*.AppImage dist/*.deb dist/*.rpm dist/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" dist/*.exe dist/*.pkg dist/*.AppImage dist/*.deb dist/*.rpm "${EXTRA[@]}" dist/SHA256SUMS.txt --clobber
             gh release edit "$TAG" --notes-file notes.md
           else
-            gh release create "$TAG" dist/*.exe dist/*.pkg dist/*.AppImage dist/*.deb dist/*.rpm dist/SHA256SUMS.txt \
+            gh release create "$TAG" dist/*.exe dist/*.pkg dist/*.AppImage dist/*.deb dist/*.rpm "${EXTRA[@]}" dist/SHA256SUMS.txt \
               --title "Negative Converter $VERSION" --notes-file notes.md --target "$GITHUB_SHA"
           fi
