@@ -1,0 +1,4 @@
+# For building the user manual (docs/manual/build.py and screenshots.py).
+# screenshots.py also needs the app's own requirements (requirements.txt).
+reportlab>=4.0
+pillow>=10.0

@@ -4,3 +4,6 @@ dist/
 __pycache__/
 *.spec
 *.negconv.json
+
+# manual build scratch
+docs/manual/__pycache__/

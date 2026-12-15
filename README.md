@@ -146,6 +146,8 @@ To ship a user manual with a release, add it as `docs/Negative-Converter-<versio
 The release then attaches it and lists its checksum. A manual pushed after its
 version was released is attached by `.github/workflows/attach-manual.yml` without
 rebuilding the installers. Pushes that only change `docs/` or `README.md` skip the build.
+Every new version should come with an updated manual: `docs/manual/README.md` explains
+how to update the text and screenshots and rebuild it.
 
 Builds use exact, pinned versions of everything they download:
 - Python packages: `requirements-build.txt`. `requirements.txt` keeps looser

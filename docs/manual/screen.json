@@ -1,0 +1,2 @@
+{ "synchronousWindowSystemEvents": false, "windowFrameMargins": false,
+  "screens": [ { "name": "big", "x": 0, "y": 0, "width": 5120, "height": 3200, "logicalDpi": 96, "logicalBaseDpi": 96 } ] }

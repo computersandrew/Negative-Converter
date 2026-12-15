@@ -2,11 +2,12 @@ name: Build installers
 
 on:
   push:
-    # The user manual (docs/) and README don't change the app: pushing only
-    # those skips the build. attach-manual.yml adds a new manual to the release.
+    # The user manual (docs/), README and CLAUDE.md don't change the app: pushing
+    # only those skips the build. attach-manual.yml adds a new manual to the release.
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "CLAUDE.md"
   workflow_dispatch:
 
 # Jobs get read-only access to the repo unless they ask for more (only the
@@ -185,6 +186,8 @@ jobs:
             cp "docs/$MANUAL" dist/
             EXTRA=("dist/$MANUAL")
             echo "- **User manual (PDF):** \`$MANUAL\`, every feature explained, with screenshots." >> notes.md
+          else
+            echo "::warning::No user manual for $VERSION (docs/$MANUAL). See docs/manual/README.md."
           fi
           ls -la dist
           # checksums, so anyone can confirm their download is the one built here
