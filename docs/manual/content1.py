@@ -14,7 +14,7 @@ def part1():
                "JPEGs or TIFFs ready to share or print.", "lead"))
     s.append(P("It was made for the RPI Photo Club, modelled on Filmomat SmartConvert's workflow, and runs on "
                "macOS, Windows and Linux. It's free and open source (MIT licence) and never changes your "
-               "original files."))
+               "original files (it only removes a scan when you Delete it)."))
     s.append(h2("What it does", "ch1-what"))
     s += bullets([
         "<b>Converts</b> colour negatives, black &amp; white negatives and slides from RAW files (Canon CR2/CR3, "
@@ -174,7 +174,7 @@ def part1():
         ["6", "Image", "The converted frame. Click to zoom; drag to pan."],
         ["7", "Edit Crop, Before / After", "Draw or adjust the crop; compare with and without your edits."],
         ["8", "Image buttons", "Add, Clear, Skip, Watch Folder, Reset Settings, Reset All, Copy and Paste "
-         "Settings."],
+         "Settings, Delete."],
         ["9", "Rotation", "Rotate left / right, mirror, and straighten in 0.1° steps or automatically."],
         ["10", "Tone", "Contrast, Density, Saturation (Tone in black &amp; white) and the Look menu."],
         ["11", "Colour", "C / M / Y filtration, Auto WB, Recalc and Reset WB."],
@@ -251,7 +251,7 @@ def part1():
                + C("IMG_0002.CR2.negconv.json") + ". If the scan's folder is read-only (a card, a network share), "
                "the file goes in the app's own data folder instead. When you add the same scans again, all your "
                "edits come back: tone, colour, crop, rotation, straightening, healed spots and film-base picks."))
-    s.append(P("Your original scans are never modified. To start a roll completely fresh, clear the images, "
+    s.append(P("Your original scans are never modified; only Delete removes one. To start a roll completely fresh, clear the images, "
                "delete its " + C(".negconv.json") + " files and add the scans again, or use Reset All."))
     s.append(h2("Reset Settings and Reset All", "ch6-reset"))
     s.append(P("<b>Reset Settings</b> puts the current image back to how it first opened: tone, colour, look, "
@@ -266,7 +266,27 @@ def part1():
                "pasting to a whole roll is also one step."))
     s.append(h2("Clear Images", "ch6-clear"))
     s.append(P("<b>Clear Images</b> empties the session. Scans still loading are stopped, and the memory used for "
-               "zooming is freed. Nothing is deleted from disk, and your edits are already saved."))
+               "zooming is freed. Nothing is deleted from disk, and your edits are already saved. To remove scans "
+               "from their folder, use Delete Image (below)."))
+    s.append(h2("Deleting images", "ch6-delete"))
+    s.append(P("<b>Delete Image…</b> (" + K("Delete") + " or " + K("Cmd/Ctrl+Backspace") + ") removes the "
+               "current scan from its folder, not just from the session. With several thumbnails selected the "
+               "button reads <b>Delete N Images…</b> and deletes all of them. Use it for blank frames, "
+               "duplicates and test shots."))
+    s += fig(I + "delete.jpg", "Figure 6.1 — Deleting three selected images. Cancel is the default button.",
+             width=0.56)
+    s += bullets([
+        "The app always asks first. Pressing Return or Esc in that box cancels.",
+        "Files go to the <b>Trash</b> (Mac, Linux) or <b>Recycle Bin</b> (Windows), so you can put them back. "
+        "The scan's " + C(".negconv.json") + " edit file goes with it; restore both and your edits come back "
+        "when you add the scan again.",
+        "If the Trash can't take a file (some network drives and memory cards), you're told and offered "
+        "<b>Delete Permanently</b>. That can't be undone, so <b>Keep</b> is the default.",
+        "Deleting isn't an undo step: " + K("Cmd/Ctrl+Z") + " won't bring a scan back. Restore it from the Trash "
+        "and add it again.",
+        "Exported JPEGs and TIFFs aren't touched, and a scan still loading can't be deleted until it has opened.",
+        "While typing in a value box, " + K("Delete") + " edits the text as usual.",
+    ])
 
     # ------------------------------------------------------------ 7 film types
     s += chapter(7, "Film Types", "ch7")

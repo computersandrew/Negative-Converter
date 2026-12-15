@@ -5,7 +5,7 @@ help from **Claude** by Anthropic. MIT licensed (see `installer/LICENSE.txt`). W
 
 **Download:** [latest release](https://github.com/computersandrew/Negative-Converter/releases/latest), with the Windows Setup.exe, the Mac .pkg, and a Linux AppImage, .deb and .rpm. No GitHub account needed.
 
-**User manual:** [Negative Converter 1.4.6 User Manual (PDF)](docs/Negative-Converter-1.4.6-Manual.pdf), 33 pages on installing, scanning, every control, tethered scanning, exporting and troubleshooting. It's also attached to the release.
+**User manual:** [Negative Converter 1.4.7 User Manual (PDF)](docs/Negative-Converter-1.4.7-Manual.pdf), 33 pages on installing, scanning, every control, tethered scanning, exporting and troubleshooting. It's also attached to the release.
 
 A small film-negative converter for macOS, Windows and Linux, modelled on Filmomat
 SmartConvert's workflow: drop in camera scans (RAW or TIFF), get balanced
@@ -28,7 +28,7 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **Straighten** | Fine rotation in 0.1° steps (– / + or the , and . keys). **Auto** measures the film edge against the holder and squares it up (up to ±6°). Auto Crop then re-crops the straightened frame. |
 | **Histogram** | RGB histogram beside the title. The corner triangles turn red when shadows crush to black (left) or a channel blows out (right). Click it, or press J, to see clipped areas on the image (red = highlights, blue = shadows). |
 | **Dust removal** | **Spot Heal** (P): click dust to replace it with matching texture from nearby, scroll to size the brush, right-click or Alt-click to undo a spot. **Dust** auto filter: Low removes only opaque specks; Medium and High catch more but can take out small highlights (catchlights, string lights), so it's Off by default. Spots follow the frame through rotation, straightening and re-cropping, and are applied at full resolution on export. |
-| **Saved edits** | Every change is saved automatically in a small `<file>.negconv.json` next to the scan (or in the app's data folder if that folder is read-only). Reopen the scans and you pick up where you left off. Originals are never touched. |
+| **Saved edits** | Every change is saved automatically in a small `<file>.negconv.json` next to the scan (or in the app's data folder if that folder is read-only). Reopen the scans and you pick up where you left off. Originals are never changed (only **Delete** removes a scan, and it goes to the Trash). |
 | **Zoom** | Click = 3×, double-click = 10× (about 1:1 on a 50 MP scan), triple-click = 16×. Drag to pan, click to fit, Z / 0 from the keyboard. Detail comes from the full-resolution scan. |
 | **Panels & themes** | Fold the thumbnails or controls away with the arrow strips (Tab = both, F7 / F8). THEME in the top bar changes the accent colour. |
 | **Inversion** | Per-channel levels in density (log) space, taken from the frame itself. This removes the orange mask. |
@@ -49,6 +49,7 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **Copy / Paste Settings** | Copy from one frame, then paste onto the selected thumbnails or all the others. You choose what goes across: Tone; Look; Colour adjustments (C/M/Y trims added on top of each image's own Auto WB); Film type; Rotation & flip; Crop. **Lock colour to this frame** instead gives every image this frame's film reading and white balance, for consistent colour across a roll shot in the same light. |
 | **Undo / Redo** | Every adjustment, paste and lock can be undone (Ctrl/Cmd+Z, redo Ctrl/Cmd+Shift+Z). Holding a key counts as one step. |
 | **Skip Image** | Marks the frame "SKIP" and leaves it out of Export All. |
+| **Delete Image** | **Delete Image…** (Delete or Ctrl/Cmd+Backspace) removes the selected scans from their folder as well as the session, after asking. They go to the Trash / Recycle Bin together with their saved edits, so you can put them back; if the Trash can't take a file (some network drives and cards) you're offered Delete Permanently. Exports aren't touched. |
 | **Reset Settings / Reset All** | Puts images back to how they first opened: tone, colour, look, crop, rotation, straightening, dust spots and film-base picks. **Reset Settings** does the selected thumbnails (or the current image); **Reset All** does every image, after asking. Film type and Skip marks are kept, the scans themselves are never touched, and either is one undo step. |
 | **Export Selection / Export All** | Opens the export dialog. Click one or more sizes:
   - **Standard:** 12 MP JPEG at quality 85, about 5 MB. For sharing and the web.
@@ -93,6 +94,7 @@ Press **H** (or F1) in the app for this list.
 | Tab · F7 · F8 | Hide panels: both · thumbnails · controls |
 | N | Recalc |
 | X | Skip / unskip |
+| Delete · Cmd/Ctrl+Backspace | Delete image (to the Trash, after asking) |
 | Space / Shift+Space | Next / previous image (also Page Down / Page Up) |
 | I | About / credits |
 | Cmd/Ctrl+O | Add images |

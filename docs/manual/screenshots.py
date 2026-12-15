@@ -140,6 +140,12 @@ dialog("export_multi", w.export_all,
                   d.parent_dir.setText(f"{SHOWN_HOME}/Pictures/Scans/{ROLL_NAME}")))
 w.copy_settings(); sel(2)
 dialog("paste", w.paste_settings)
+sel(1)
+for r in (2, 3):
+    w.thumbs.item(r).setSelected(True)
+pump(0.5)
+dialog("delete", w.delete_images)          # the confirmation only: it's grabbed and cancelled
+sel(1)
 ACCEPT[0] = True
 
 
@@ -185,7 +191,7 @@ jpg("crop", "crop.png", box=(860, 160, 2080, 2290), width=1000)
 jpg("zoom", "zoom.png", box=(860, 160, 2080, 2290), width=1000)
 jpg("hist", "main.png", box=(1540, 180, 2060, 340))
 jpg("watchbar", "watching.png", box=(1400, 0, 2880, 92), q=90)
-for n in ("export_multi", "watch", "paste"):
+for n in ("export_multi", "watch", "paste", "delete"):
     jpg(n, n + ".png", q=90)
 sheet = sorted(S.glob("sheet_out*.jpg"))[0]
 Image.open(sheet).resize((1275, 1650), Image.LANCZOS).save(IMG / "sheet_out.jpg", quality=86)

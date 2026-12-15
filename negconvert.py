@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
-from PySide6.QtCore import QEvent, QItemSelectionModel, QMarginsF, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
+from PySide6.QtCore import QEvent, QFile, QItemSelectionModel, QMarginsF, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QTextBrowser, QMenu,
@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.6"
+APP_VERSION = "1.4.7"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -1993,6 +1993,51 @@ def _sidecar_fallback(path):
     base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     h = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()[:20]
     return os.path.join(base or os.path.expanduser("~"), "sidecars", h + ".json")
+
+
+def trash_name():
+    return "Recycle Bin" if sys.platform == "win32" else "Trash"
+
+
+def move_to_trash(path):
+    """Move a file to the system Trash / Recycle Bin. True when it's gone from
+    its folder (or wasn't there). Qt's own (native on Mac and Windows) first,
+    then send2trash (the freedesktop.org Trash on Linux)."""
+    if not os.path.lexists(path):
+        return True
+    try:
+        if QFile.moveToTrash(path) and not os.path.lexists(path):
+            return True
+    except Exception:
+        pass
+    try:
+        from send2trash import send2trash
+        send2trash(path)
+    except Exception:
+        return False
+    return not os.path.lexists(path)
+
+
+def delete_scan_files(path, permanently=False):
+    """Remove a scan and its saved edits. Returns True if the scan is gone."""
+    gone = (lambda p: _remove(p)) if permanently else move_to_trash
+    if not gone(path):
+        return False
+    side = path + SIDECAR_EXT
+    if not gone(side):
+        _remove(side)
+    _remove(_sidecar_fallback(path))
+    return True
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
 
 
 def save_sidecar(frame):
@@ -4113,6 +4158,10 @@ class MainWindow(QMainWindow):
         g.addWidget(button("Copy Settings", self.copy_settings), 3, 0)
         self.paste_btn = button("Paste Settings", self.paste_settings)
         g.addWidget(self.paste_btn, 3, 1)
+        self.del_btn = button("Delete Image…", self.delete_images)
+        self.del_btn.setToolTip(f"Move the selected scans and their saved edits to the {trash_name()} "
+                                "(Delete or Ctrl/Cmd+Backspace)")
+        g.addWidget(self.del_btn, 4, 0, 1, 2)
         side.addWidget(p1)
 
         p2 = panel(); v2 = QVBoxLayout(p2); v2.setContentsMargins(14, 12, 14, 12); v2.setSpacing(10)
@@ -4280,6 +4329,7 @@ class MainWindow(QMainWindow):
         ("Tab  ·  F7  ·  F8", "Hide panels: both · thumbnails · controls"),
         ("N", "Recalc"),
         ("X", "Skip / unskip image"),
+        ("Delete  /  Ctrl+Backspace", f"Delete image (moves the scan to the {trash_name()})"),
         ("1  /  2  /  3", "Color negative / Black & white / Slide"),
         ("Ctrl+Shift+C  /  Ctrl+Shift+V", "Copy / paste settings"),
         ("Ctrl+Z  /  Ctrl+Shift+Z", "Undo / redo"),
@@ -4327,6 +4377,8 @@ class MainWindow(QMainWindow):
         key("B", self.auto_wb)
         key("N", self.recalc)
         key("X", self.toggle_skip)
+        key(QKeySequence.StandardKey.Delete, self.delete_images)
+        key("Ctrl+Backspace", self.delete_images)
         key(Qt.Key.Key_Space, self.next)
         key("Shift+Space", self.prev)
         key(Qt.Key.Key_PageDown, self.next)
@@ -4563,6 +4615,8 @@ class MainWindow(QMainWindow):
         self.skip_btn.setText("Unskip Image" if f and f.skip else "Skip Image")
         nsel = len({i.row() for i in self.thumbs.selectedIndexes()})
         self.reset_btn.setText(f"Reset {nsel} Images" if nsel > 1 else "Reset Settings")
+        self.del_btn.setText(f"Delete {nsel} Images…" if nsel > 1 else "Delete Image…")
+        self.del_btn.setEnabled(bool(self.frames))
         a = p.angle
         self.angle_label.show_value("0.0°" if not a else
                                     f"{a:+.1f}°" if round(a, 1) == round(a, 2) else f"{a:+.2f}°")
@@ -4696,6 +4750,112 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         self.add_files([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+    # ---------- delete ----------
+    def delete_images(self):
+        """Delete the selected images (or the current one): the scans and their
+        saved edits go to the Trash / Recycle Bin, and leave the session."""
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes()})
+        picked = [self.frames[r] for r in rows if r < len(self.frames)] if len(rows) > 1 else \
+            ([self.current()] if self.current() else [])
+        frames = [f for f in picked if f.ready or f.error]
+        if not frames:
+            if picked:
+                self.status("Wait for the image to finish loading, then delete it")
+            return
+        n, T = len(frames), trash_name()
+        s = "s" if n != 1 else ""
+        names = ", ".join(f.name for f in frames[:4]) + (f" and {n - 4} more" if n > 4 else "")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Delete")
+        box.setText(f"Move {n} image{s} to the {T}?")
+        box.setInformativeText(
+            f"{names}\n\nThe scan file{s} and saved edits are removed from the folder. You can put them back "
+            f"from the {T}. Copies you've already exported aren't touched."
+            + (f"\n\n{len(picked) - n} still loading won't be deleted." if len(picked) > n else ""))
+        go = box.addButton(f"Move to {T}", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+        for f in frames:
+            self._dirty.discard(f)            # never write edits back for a deleted scan
+        gone, stuck = [], []
+        for f in frames:
+            (gone if delete_scan_files(f.path) else stuck).append(f)
+        removed_permanently = 0
+        if stuck:
+            k = len(stuck)
+            ask = QMessageBox(self)
+            ask.setIcon(QMessageBox.Icon.Warning)
+            ask.setWindowTitle("Delete")
+            ask.setText(f"{k} file{'s' if k != 1 else ''} couldn't be moved to the {T}.")
+            ask.setInformativeText(
+                ", ".join(f.name for f in stuck[:4]) + (f" and {k - 4} more" if k > 4 else "") +
+                f"\n\nThis happens on some network drives and memory cards. Delete "
+                f"{'them' if k != 1 else 'it'} permanently instead? This can't be undone.")
+            perm = ask.addButton("Delete Permanently", QMessageBox.ButtonRole.DestructiveRole)
+            keep = ask.addButton("Keep", QMessageBox.ButtonRole.RejectRole)
+            ask.setDefaultButton(keep)
+            ask.exec()
+            if ask.clickedButton() is perm:
+                for f in stuck:
+                    if delete_scan_files(f.path, permanently=True):
+                        gone.append(f)
+                        removed_permanently += 1
+            for f in stuck:
+                if f not in gone:
+                    self._dirty.add(f)        # still there: keep saving its edits
+        if gone:
+            self._remove_frames(gone)
+        trashed = len(gone) - removed_permanently
+        parts = []
+        if trashed:
+            parts.append(f"Moved {trashed} image{'s' if trashed != 1 else ''} to the {T}")
+        if removed_permanently:
+            parts.append(f"deleted {removed_permanently} permanently")
+        if len(gone) < n:
+            parts.append(f"kept {n - len(gone)}")
+        self.status(" · ".join(parts) if parts else "Nothing deleted", 8000)
+
+    def _remove_frames(self, frames):
+        """Take frames out of the session (after their files were deleted)."""
+        cur = self.current()
+        if cur in frames:
+            if self.crop_mode:
+                self.cancel_crop()
+            if self.base_mode:
+                self.toggle_base_pick(False)
+            if self.view.heal_mode:
+                self.toggle_heal(False)
+            self._full = None
+            self.view.reset_zoom()
+        rows = sorted((self.frames.index(f) for f in frames if f in self.frames), reverse=True)
+        first = rows[-1] if rows else 0
+        self.thumbs.blockSignals(True)
+        for r in rows:
+            self.thumbs.takeItem(r)
+            del self.frames[r]
+        self.thumbs.blockSignals(False)
+        if self.clipboard and self.clipboard.get("frame") in frames:
+            self.clipboard = None
+        if self._watch is not None:
+            for f in frames:
+                self._watch.known.discard(_pkey(f.path))   # a new scan of that name may come in
+        self.cur = -1
+        if self.frames:
+            row = self.frames.index(cur) if cur in self.frames else min(first, len(self.frames) - 1)
+            self.thumbs.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            if self.cur != row:
+                self.select(row)
+        else:
+            self.thumbs.clear()
+            self.view.message = "Add images or drop RAW files here"
+        self._reroll()
+        self._update_controls()
+        self.schedule_refresh()
 
     # ---------- watch folder ----------
     def toggle_watch(self):

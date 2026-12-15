@@ -4,3 +4,4 @@ rawpy>=0.21
 tifffile>=2023.7.10
 pillow>=9.0
 certifi>=2023.7.22
+send2trash>=1.8

@@ -35,6 +35,7 @@ KEYS = [
     ("Images and files", [
         ("Space  /  Shift+Space", "Next / previous image (also Page Down / Page Up)"),
         ("X", "Skip / unskip image"),
+        ("Delete · Cmd/Ctrl+Backspace", "Delete image (to the Trash, after asking)"),
         ("Cmd/Ctrl+A", "Select all thumbnails"),
         ("Cmd/Ctrl+Shift+C  /  V", "Copy / paste settings"),
         ("Cmd/Ctrl+Z", "Undo"),
@@ -53,6 +54,7 @@ KEYS = [
 # The manual's version history, newest first. Add a row for every release:
 # build.py refuses to build without one for the version in negconvert.py.
 HISTORY = [
+    ("1.4.7", "Delete Image: removes scans from the folder to the Trash / Recycle Bin, with their saved edits."),
     ("1.4.6", "Export sizes as buttons (Standard, Large, Full res JPEG or TIFF); several sizes in one pass."),
     ("1.4.5", "RPI Photo Club logo in About and both installers."),
     ("1.4.4", "Type in any value; Reset Settings for all selected images; Reset All; Look follows the "

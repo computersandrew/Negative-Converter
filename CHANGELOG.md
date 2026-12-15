@@ -3,6 +3,19 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.7 — 2026-12-14
+
+### Added
+- **Delete images.** **Delete Image…** under the image buttons (or the Delete key, or Ctrl/Cmd+Backspace) removes the scan from its folder as well as from the session. With several thumbnails selected it reads **Delete N Images…** and deletes them all.
+  - It asks first, listing the files, with **Cancel** as the default button.
+  - Files go to the **Trash** (Mac, Linux) or **Recycle Bin** (Windows), not straight off the disk, so you can put them back. The scan's saved edits (`.negconv.json`) go with it, so restoring both brings your edits back too.
+  - If the Trash can't take a file (some network drives and memory cards), the app says so and offers **Delete Permanently**, with **Keep** as the default.
+  - Exported copies aren't touched. Frames still loading are left alone.
+  - Deleting can't be undone with Cmd/Ctrl+Z; restore from the Trash instead.
+
+### Build
+- New dependency: `send2trash` 2.2.0, the Trash fallback used on Linux and wherever Qt's own Move to Trash isn't available.
+
 ## 1.4.6 — 2026-12-14
 
 ### Changed
