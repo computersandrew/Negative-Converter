@@ -5,6 +5,8 @@ help from **Claude** by Anthropic. MIT licensed (see `installer/LICENSE.txt`). W
 
 **Download:** [latest release](https://github.com/computersandrew/Negative-Converter/releases/latest), with the Windows Setup.exe, the Mac .pkg, and a Linux AppImage, .deb and .rpm. No GitHub account needed.
 
+**User manual:** [Negative Converter 1.4.6 User Manual (PDF)](docs/Negative-Converter-1.4.6-Manual.pdf), 33 pages on installing, scanning, every control, tethered scanning, exporting and troubleshooting. It's also attached to the release.
+
 A small film-negative converter for macOS, Windows and Linux, modelled on Filmomat
 SmartConvert's workflow: drop in camera scans (RAW or TIFF), get balanced
 positives out, adjust them like a Frontier, and export.
@@ -139,6 +141,11 @@ PyInstaller and the installer tools only build for the OS they run on.
 
 The version comes from `APP_VERSION` in `negconvert.py`. Change it there and both
 installers follow. Add a matching section to `CHANGELOG.md` for each release.
+
+To ship a user manual with a release, add it as `docs/Negative-Converter-<version>-Manual.pdf`.
+The release then attaches it and lists its checksum. A manual pushed after its
+version was released is attached by `.github/workflows/attach-manual.yml` without
+rebuilding the installers. Pushes that only change `docs/` or `README.md` skip the build.
 
 Builds use exact, pinned versions of everything they download:
 - Python packages: `requirements-build.txt`. `requirements.txt` keeps looser
