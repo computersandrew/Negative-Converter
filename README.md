@@ -1,11 +1,11 @@
 # RPI Photo Club — Negative Converter
 
 Design & development by **Andrew Dieu**, ECSE '29, for the RPI Photo Club, with a little
-help from **Claude** by Anthropic. MIT licensed (see `installer/LICENSE.txt`). What changed in each version: [`CHANGELOG.md`](CHANGELOG.md), also under About → What's New in the app.
+help from **Claude** by Anthropic. Free software under the [GNU GPL v3 or later](LICENSE) (versions up to 1.4.7 were MIT). What changed in each version: [`CHANGELOG.md`](CHANGELOG.md), also under About → What's New in the app.
 
 **Download:** [latest release](https://github.com/computersandrew/Negative-Converter/releases/latest), with the Windows Setup.exe, the Mac .pkg, and a Linux AppImage, .deb and .rpm. No GitHub account needed.
 
-**User manual:** [Negative Converter 1.4.7 User Manual (PDF)](docs/Negative-Converter-1.4.7-Manual.pdf), 33 pages on installing, scanning, every control, tethered scanning, exporting and troubleshooting. It's also attached to the release.
+**User manual:** [Negative Converter 1.4.8 User Manual (PDF)](docs/Negative-Converter-1.4.8-Manual.pdf), 35 pages on installing, scanning, every control, tethered scanning, exporting and troubleshooting. It's also attached to the release.
 
 A small film-negative converter for macOS, Windows and Linux, modelled on Filmomat
 SmartConvert's workflow: drop in camera scans (RAW or TIFF), get balanced
@@ -25,7 +25,7 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **Fix Lens Falloff** | Removes the bright, tinted corners and edges caused by vignetting in the scanning lens, which Lightroom normally removes with a lens profile before Negative Lab Pro sees the file. The falloff is learned from your own thin negatives (it needs at least two), remembered for that camera's scan size, and applied to previews and full-resolution exports. Untick it to compare. |
 | **Auto Exposure** | Brings thin, under-exposed negatives (flash shots) up to normal brightness by stretching each frame's density range until its brightest 2% reaches a common level. Well-exposed frames are left nearly alone. Density still adjusts from there. On by default. |
 | **Look** | Print curve: **Standard** (close to a lab scan / Negative Lab Pro), **Frontier** (punchier) or **Soft** (flatter, lifted blacks). Key L cycles. Applies to every selected thumbnail (or just the current image), like Dust and the film type. |
-| **Straighten** | Fine rotation in 0.1° steps (– / + or the , and . keys). **Auto** measures the film edge against the holder and squares it up (up to ±6°). Auto Crop then re-crops the straightened frame. |
+| **Straighten** | A slider up to ±10° (Shift-drag for fine, , and . keys for 0.1° steps, double-click for 0°). **Auto Level** measures the film edge against the holder and squares it up (up to ±6°). Auto Crop then re-crops the straightened frame. |
 | **Histogram** | RGB histogram beside the title. The corner triangles turn red when shadows crush to black (left) or a channel blows out (right). Click it, or press J, to see clipped areas on the image (red = highlights, blue = shadows). |
 | **Dust removal** | **Spot Heal** (P): click dust to replace it with matching texture from nearby, scroll to size the brush, right-click or Alt-click to undo a spot. **Dust** auto filter: Low removes only opaque specks; Medium and High catch more but can take out small highlights (catchlights, string lights), so it's Off by default. Spots follow the frame through rotation, straightening and re-cropping, and are applied at full resolution on export. |
 | **Saved edits** | Every change is saved automatically in a small `<file>.negconv.json` next to the scan (or in the app's data folder if that folder is read-only). Reopen the scans and you pick up where you left off. Originals are never changed (only **Delete** removes a scan, and it goes to the Trash). |
@@ -35,10 +35,11 @@ Plain solid background, square corners, Helvetica, and RPI Primary Red
 | **Auto WB** | Lines up the three colour layers' tone curves through the midtones (the main thing that makes Negative Lab Pro / Frontier scans look clean). For a sunset or other single-colour scene, use **Reset WB** and filter by hand. |
 | **Recalc** | Re-reads levels + white balance from the current crop (use after cropping out a holder). |
 | **Contrast / Density / Saturation** | Contrast pivots on the midtones. Higher density = darker print, like an enlarger. |
-| **Typed values** | Click any number (Contrast, Density, Saturation / Tone, C / M / Y, Straighten) and type a value instead of stepping to it. Enter or clicking away applies it, Esc cancels. Values outside the range are set to the nearest limit. |
+| **Sliders** | Contrast, Density, Saturation (Tone in B&W), Cyan / Magenta / Yellow and Straighten are sliders. Neutral sits in the middle; drag (Shift for fine), click the track to jump, double-click to reset. The colour sliders show their two colours along the track. A drag is one undo step; the keyboard shortcuts still step them. |
+| **Typed values** | Click any number (Contrast, Density, Saturation / Tone, C / M / Y, Straighten) and type a value instead of dragging to it. Enter or clicking away applies it, Esc cancels. Values outside the range are set to the nearest limit. |
 | **C / M / Y** | Printer-style filtration, applied as a per-channel midtone curve so black and white stay neutral. C + = more cyan (less red), etc. |
 | **L / R / Mirror** | Rotate and flip. The crop follows the image. |
-| **Edit Crop** | Drag to draw, drag inside to move, aspect presets (3:2, 4:3, 5:4, 7:6, 1:1, 16:9, XPan). Apply re-reads the colour for the new crop and keeps your C/M/Y trims. |
+| **Edit Crop** | Drag the edges or corners (Shift keeps the shape, Option/Alt resizes from the centre), drag inside to move, drag outside to draw a new box, double-click or Return to apply. Aspect presets (3:2, 4:3, 5:4, 7:6, 1:1, 16:9, XPan). Apply re-reads the colour for the new crop and keeps your C/M/Y trims. |
 | **Fix Distortion** | Learns your copy setup's lens distortion (barrel / pincushion) and keystone (camera not quite square to the film) from the frame edges of each roll, and removes it from preview, crop, zoom and export. Learned per roll; on by default. |
 | **Roll Analysis** | One reading of film base and colour for the whole roll, so frames shot in the same light match. A roll = the scans in one folder with the same film type. Auto Exposure still evens out brightness per frame (turn it off for one exposure across the roll). Your C/M/Y and Density tweaks stay per frame. |
 | **Pick Film Base** | Click the clear film between frames (O) to measure the film base exactly instead of estimating it from the picture. Refuses clicks on the picture or holder. Shift+O = automatic again. |

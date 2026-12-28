@@ -51,7 +51,7 @@ except ImportError:
 # Look & feel
 # --------------------------------------------------------------------------
 APP_NAME = "Negative Converter"
-APP_VERSION = "1.4.7"
+APP_VERSION = "1.4.8"
 ORG_NAME = "RPI Photo Club"
 RPI_RED = "#D6001C"          # RPI Primary Red
 THEMES = [  # name, accent, darker accent (hover/pressed)
@@ -3186,6 +3186,7 @@ class PasteDialog(QDialog):
 class ImageView(QWidget):
     """Preview with an optional crop editor and a spot-healing brush."""
     cropEdited = Signal()
+    cropApply = Signal()                       # double-click inside the crop box
     healAdd = Signal(float, float, float)      # x, y, radius in image pixels
     healRemove = Signal(float, float)
     basePicked = Signal(float, float)          # x, y in image pixels (film-base picker)
@@ -3296,6 +3297,11 @@ class ImageView(QWidget):
             self.zoom_to(self.ZOOMS[min(n, 3)], pos)
 
     def mouseDoubleClickEvent(self, e):
+        if self.crop_mode and self._pix and e.button() == Qt.MouseButton.LeftButton \
+                and self.crop != FULL and self._crop_hit(e.position()) == "move":
+            self._drag = None
+            self.cropApply.emit()
+            return
         self.mousePressEvent(e)          # count it like any other click
 
     def paintEvent(self, _):
@@ -3363,6 +3369,12 @@ class ImageView(QWidget):
             p.setPen(QPen(QColor(accent()), 2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(cr)
+            # handles: corners and edge midpoints (every edge can be dragged along its length)
+            hs = 10
+            for hx, hy in self._handle_points(cr):
+                box = QRectF(hx - hs / 2, hy - hs / 2, hs, hs)
+                p.fillRect(box.adjusted(-1, -1, 1, 1), QColor(0, 0, 0, 200))
+                p.fillRect(box, QColor(accent()))
         if self.heal_mode:
             k = r.width() / self._pix.width()
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -3444,11 +3456,10 @@ class ImageView(QWidget):
         if not (self.crop_mode and self._pix) or e.button() != Qt.MouseButton.LeftButton:
             return
         nx, ny = self._norm(e.position())
-        x, y, w, h = self.crop
-        if self.crop != FULL and x < nx < x + w and y < ny < y + h:
-            self._drag = ("move", nx, ny, self.crop)
-        else:
-            self._drag = ("new", nx, ny, self.crop)
+        hit = self._crop_hit(e.position())
+        if hit == "move" and self.crop == FULL:
+            hit = None                     # no crop yet: dragging inside draws one
+        self._drag = (hit or "new", nx, ny, self.crop)
 
     def mouseMoveEvent(self, e):
         if self._split_drag:
@@ -3478,6 +3489,9 @@ class ImageView(QWidget):
                 self.update()
             return
         if not self._drag:
+            if self.crop_mode and self._pix:
+                self.setCursor(self.CROP_CURSORS.get(self._crop_hit(e.position()),
+                                                     Qt.CursorShape.CrossCursor))
             return
         mode, sx, sy, start = self._drag
         nx, ny = self._norm(e.position())
@@ -3486,10 +3500,15 @@ class ImageView(QWidget):
             x = min(max(x + nx - sx, 0.0), 1.0 - w)
             y = min(max(y + ny - sy, 0.0), 1.0 - h)
             self.crop = (x, y, w, h)
-        else:
+        elif mode == "new":
             rect = self._rect_from(sx, sy, nx, ny)
             if rect[2] > 0.02 and rect[3] > 0.02:
                 self.crop = rect
+        else:
+            mods = e.modifiers()
+            self.crop = self._resized(start, mode, nx - sx, ny - sy,
+                                      keep=bool(mods & Qt.KeyboardModifier.ShiftModifier),
+                                      centred=bool(mods & Qt.KeyboardModifier.AltModifier))
         self.update()
 
     def mouseReleaseEvent(self, e):
@@ -3509,6 +3528,92 @@ class ImageView(QWidget):
         if self._drag:
             self._drag = None
             self.cropEdited.emit()
+
+    CROP_CURSORS = {
+        "l": Qt.CursorShape.SizeHorCursor, "r": Qt.CursorShape.SizeHorCursor,
+        "t": Qt.CursorShape.SizeVerCursor, "b": Qt.CursorShape.SizeVerCursor,
+        "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
+        "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
+        "move": Qt.CursorShape.SizeAllCursor,
+    }
+    CROP_GRAB = 10          # px either side of an edge that still grabs it
+    CROP_MIN = 0.02         # smallest crop side, fraction of the image
+
+    def _crop_widget_rect(self):
+        r = self.image_rect()
+        x, y, w, h = self.crop
+        return QRectF(r.x() + x * r.width(), r.y() + y * r.height(), w * r.width(), h * r.height())
+
+    @staticmethod
+    def _handle_points(cr):
+        xs = (cr.left(), cr.center().x(), cr.right())
+        ys = (cr.top(), cr.center().y(), cr.bottom())
+        return [(xs[i], ys[j]) for j in range(3) for i in range(3) if (i, j) != (1, 1)]
+
+    def _crop_hit(self, pos):
+        """Which part of the crop box is under the pointer: an edge ("l", "r",
+        "t", "b"), a corner ("tl", ...), "move" (inside), or None (outside)."""
+        cr = self._crop_widget_rect()
+        g = self.CROP_GRAB
+        # a small box gets a smaller grab zone so its inside stays reachable
+        g = min(g, max(3.0, cr.width() / 4), max(3.0, cr.height() / 4))
+        px, py = pos.x(), pos.y()
+        in_x = cr.left() - g <= px <= cr.right() + g
+        in_y = cr.top() - g <= py <= cr.bottom() + g
+        if not (in_x and in_y):
+            return None
+        side = ("l" if abs(px - cr.left()) <= g else "r" if abs(px - cr.right()) <= g else "")
+        vert = ("t" if abs(py - cr.top()) <= g else "b" if abs(py - cr.bottom()) <= g else "")
+        if side or vert:
+            return vert + side
+        return "move"
+
+    def _resized(self, start, handle, dx, dy, keep=False, centred=False):
+        """The crop box after dragging an edge or corner by (dx, dy), in
+        fractions of the image. Holds the chosen aspect ratio (or, with Shift,
+        the box's own proportions); Alt/Option resizes about the centre."""
+        x, y, w, h = start
+        m = self.CROP_MIN
+        r = self.image_rect()
+        aspect = r.width() / max(r.height(), 1)     # image width / height in pixels
+
+        def axis(lo, size, d, grab_lo, grab_hi):
+            """New (anchor, fraction of the box before the anchor, size wanted)."""
+            if not (grab_lo or grab_hi):
+                return lo + size / 2, 0.5, size, False
+            if centred:
+                grow = -d if grab_lo else d
+                return lo + size / 2, 0.5, size + 2 * grow, True
+            if grab_lo:
+                return lo + size, 1.0, size - d, True
+            return lo, 0.0, size + d, True
+
+        ax, fx, nw, mx = axis(x, w, dx, "l" in handle, "r" in handle)
+        ay, fy, nh, my = axis(y, h, dy, "t" in handle, "b" in handle)
+
+        def room(a, f):
+            return a if f == 1.0 else 1.0 - a if f == 0.0 else 2 * min(a, 1.0 - a)
+
+        maxw, maxh = room(ax, fx), room(ay, fy)
+        ratio = None
+        if self.ratio:
+            ratio = self.ratio if w * aspect >= h else 1 / self.ratio
+        elif keep:
+            ratio = (w * aspect) / max(h, 1e-9)
+        if ratio:
+            rn = ratio / aspect                      # width / height in image fractions
+            if mx and my:
+                nw = max(nw, nh * rn)
+            elif my:
+                nw = nh * rn
+            nw = max(nw, m, m * rn)
+            nh = nw / rn
+            k = min(1.0, maxw / nw, maxh / nh)
+            nw, nh = nw * k, nh * k
+        else:
+            nw = min(max(nw, m), maxw)
+            nh = min(max(nh, m), maxh)
+        return (ax - fx * nw, ay - fy * nh, nw, nh)
 
     def _rect_from(self, x0, y0, x1, y1):
         r = self.image_rect()
@@ -3796,6 +3901,125 @@ class ValueEdit(QLineEdit):
     def focusOutEvent(self, e):
         super().focusOutEvent(e)
         self.setText(self._shown)
+
+
+class AdjustSlider(QWidget):
+    """A flat slider for one adjustment. The default value sits in the middle
+    (each half of the track covers its own side of the range), there's a soft
+    stop at the default, Shift-drag moves five times finer, and a double-click
+    resets. Colour sliders draw their two colours along the track; the others
+    fill from the middle to the value. It never takes keyboard focus or the
+    scroll wheel, so shortcuts and panel scrolling keep working."""
+    pressed = Signal()
+    moved = Signal(float)
+    released = Signal()
+    reset = Signal()
+
+    PAD = 7          # room at each end for the handle
+
+    def __init__(self, lo, hi, default, colors=None, decimals=2, parent=None):
+        super().__init__(parent)
+        self.lo, self.hi, self.default = lo, hi, default
+        self.decimals = decimals
+        self.colors = colors              # (low end, high end) or None
+        self.value = default
+        self._drag = None
+        self.setFixedHeight(24)
+        self.setMinimumWidth(90)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    # value <-> position along the track (0..1), default at 0.5
+    def pos_of(self, v):
+        v = min(max(v, self.lo), self.hi)
+        if v <= self.default:
+            return 0.5 * (v - self.lo) / max(self.default - self.lo, 1e-9)
+        return 0.5 + 0.5 * (v - self.default) / max(self.hi - self.default, 1e-9)
+
+    SNAP_PX = 4      # soft stop: this close to the middle mark gives the default
+
+    def value_at(self, t):
+        t = min(max(t, 0.0), 1.0)
+        if abs(t - 0.5) * max(self._track()[1], 1) <= self.SNAP_PX:
+            return self.default
+        if t <= 0.5:
+            v = self.lo + (self.default - self.lo) * t / 0.5
+        else:
+            v = self.default + (self.hi - self.default) * (t - 0.5) / 0.5
+        return round(min(max(v, self.lo), self.hi), self.decimals)
+
+    def set_value(self, v):
+        if v != self.value:
+            self.value = v
+            self.update()
+
+    def _track(self):
+        return self.PAD, self.width() - 2 * self.PAD
+
+    def paintEvent(self, e):
+        from PySide6.QtGui import QLinearGradient
+        p = QPainter(self)
+        x0, w = self._track()
+        cy = self.height() // 2
+        on = self.isEnabled()
+        if self.colors:
+            g = QLinearGradient(x0, 0, x0 + w, 0)
+            g.setColorAt(0.0, QColor(self.colors[0]))
+            g.setColorAt(0.5, QColor("#4A4A4A"))
+            g.setColorAt(1.0, QColor(self.colors[1]))
+            p.fillRect(QRectF(x0, cy - 2, w, 4), g)
+        else:
+            p.fillRect(QRectF(x0, cy - 2, w, 4), QColor(LINE))
+        mid = x0 + w * 0.5
+        hx = x0 + w * self.pos_of(self.value)
+        if not self.colors and on and abs(hx - mid) > 0.5:
+            p.fillRect(QRectF(min(mid, hx), cy - 2, abs(hx - mid), 4), QColor(accent()))
+        p.fillRect(QRectF(mid - 0.5, cy - 6, 1, 12), QColor(MUTED))          # the default
+        handle = QRectF(hx - 3, cy - 8, 6, 16)
+        p.fillRect(handle.adjusted(-1, -1, 1, 1), QColor(BG))
+        p.fillRect(handle, QColor(TEXT if on else MUTED))
+        p.end()
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton or not self.isEnabled():
+            return
+        x0, w = self._track()
+        hx = x0 + w * self.pos_of(self.value)
+        px = e.position().x()
+        self.pressed.emit()
+        if abs(px - hx) > 6:                  # clicked the track: jump there
+            v = self.value_at((px - x0) / max(w, 1))
+            self.value = v
+            self.update()
+            self.moved.emit(v)
+        self._drag = (px, self.pos_of(self.value))
+
+    def mouseMoveEvent(self, e):
+        if not self._drag:
+            return
+        x0, w = self._track()
+        sx, st = self._drag
+        dx = e.position().x() - sx
+        if e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            dx /= 5
+        v = self.value_at(st + dx / max(w, 1))
+        if v != self.value:
+            self.value = v
+            self.update()
+            self.moved.emit(v)
+
+    def mouseReleaseEvent(self, e):
+        if self._drag:
+            self._drag = None
+            self.released.emit()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._drag = None
+            self.reset.emit()
+
+    def wheelEvent(self, e):
+        e.ignore()                           # let the panel scroll
 
 
 def parse_number(text):
@@ -4087,6 +4311,7 @@ class MainWindow(QMainWindow):
         self.view.healAdd.connect(self._heal_add)
         self.view.healRemove.connect(self._heal_remove)
         self.view.basePicked.connect(self._base_picked)
+        self.view.cropApply.connect(lambda: self.crop_mode and self.toggle_crop())
         self.view.viewChanged.connect(lambda: self._tile_timer.start())
         center.addWidget(self.view, 1)
         crow = QHBoxLayout()
@@ -4165,45 +4390,47 @@ class MainWindow(QMainWindow):
         side.addWidget(p1)
 
         p2 = panel(); v2 = QVBoxLayout(p2); v2.setContentsMargins(14, 12, 14, 12); v2.setSpacing(10)
-        h = QHBoxLayout()
+        h = QHBoxLayout(); h.setSpacing(8)
         h.addWidget(button("L", lambda: self.rotate(1), "square"))
+        h.addWidget(button("R", lambda: self.rotate(-1), "square"))
         h.addStretch(1)
         h.addWidget(button("Mirror", self.mirror))
-        h.addStretch(1)
-        h.addWidget(button("R", lambda: self.rotate(-1), "square"))
+        auto = button("Auto Level", self.auto_straighten)
+        auto.setToolTip("Straighten the frame from the film's edges")
+        h.addWidget(auto)
         v2.addLayout(h)
-        h = QHBoxLayout()
+        h = QHBoxLayout(); h.setSpacing(10)
         lab = QLabel("Straighten")
-        lab.setObjectName("muted")
+        lab.setFixedWidth(self.LABEL_W)
         h.addWidget(lab)
-        h.addStretch(1)
-        b = button("–", lambda: self.step_angle(-0.1), "small")
-        b.setAutoRepeat(True)
-        h.addWidget(b)
-        self.angle_label = ValueEdit(lambda txt: self.set_value("angle", txt), width=60)
+        self.angle_slider = AdjustSlider(-10.0, 10.0, 0.0, decimals=1)
+        self.angle_slider.setToolTip("Straighten (, / . for 0.1°)\nDrag (Shift for fine), click the track to "
+                                     "jump, double-click to reset")
+        self.angle_slider.pressed.connect(self._angle_pressed)
+        self.angle_slider.moved.connect(self._angle_moved)
+        self.angle_slider.released.connect(self._angle_released)
+        self.angle_slider.reset.connect(lambda: self.set_value("angle", "0"))
+        h.addWidget(self.angle_slider, 1)
+        self.angle_label = ValueEdit(lambda txt: self.set_value("angle", txt), width=58)
+        self.angle_label.setFixedHeight(self.ROW_H)
         self.angle_label.setToolTip("Click to type an angle (−10° to +10°)")
         h.addWidget(self.angle_label)
-        b = button("+", lambda: self.step_angle(+0.1), "small")
-        b.setAutoRepeat(True)
-        h.addWidget(b)
-        h.addSpacing(8)
-        h.addWidget(button("Auto", self.auto_straighten))
         v2.addLayout(h)
         side.addWidget(p2)
 
         self.value_labels = {}
-        p3 = panel(); g = QGridLayout(p3); g.setContentsMargins(14, 10, 14, 10); g.setVerticalSpacing(6)
+        p3 = panel(); g = QGridLayout(p3); g.setContentsMargins(14, 10, 14, 10)
+        g.setVerticalSpacing(4); g.setHorizontalSpacing(10); g.setColumnStretch(1, 1)
         self.stepper_widgets = {}
-        for col, (attr, name) in enumerate([("contrast", "Contrast"), ("density", "Density"),
-                                            ("saturation", "Saturation")]):
-            self._stepper(g, col, attr, name)
-        self._stepper(g, 2, "tone", "Tone")          # B&W only, shares Saturation's spot
-        bp, bm = self.stepper_widgets["tone"][1], self.stepper_widgets["tone"][3]
-        bp.setToolTip("Warmer (sepia)")
-        bm.setToolTip("Cooler (selenium)")
+        self.sliders = {}
+        self._slider_row(g, 0, "contrast", "Contrast", tip="Contrast (Q / A)")
+        self._slider_row(g, 1, "density", "Density", tip="Density: right is darker (W / S)")
+        self._slider_row(g, 2, "saturation", "Saturation", tip="Saturation (E / D)")
+        self._slider_row(g, 3, "tone", "Tone", ("#7F9BB8", "#B8875A"),   # B&W only, in place of Saturation
+                         tip="Right: warmer (sepia). Left: cooler (selenium) (E / D)")
         lab = QLabel("Look")
-        lab.setObjectName("muted")
-        g.addWidget(lab, 4, 0, Qt.AlignmentFlag.AlignCenter)
+        lab.setFixedWidth(self.LABEL_W)
+        g.addWidget(lab, 4, 0)
         self.look = QComboBox()
         for k, name in LOOK_NAMES:
             self.look.addItem(name, k)
@@ -4213,14 +4440,18 @@ class MainWindow(QMainWindow):
         g.addWidget(self.look, 4, 1, 1, 2)
         side.addWidget(p3)
 
-        p4 = panel(); g = QGridLayout(p4); g.setContentsMargins(14, 10, 14, 10); g.setVerticalSpacing(6)
-        cmy = [("c", "C", "#29ABE2", "#E8251F", "#000"), ("m", "M", "#ED1E79", "#139A3B", "#fff"),
-               ("y", "Y", "#FFF200", "#1A3FF0", "#000")]
-        for col, (attr, name, plus, minus, ptext) in enumerate(cmy):
-            self._stepper(g, col, attr, name, plus, minus, ptext)
-        g.addWidget(button("Auto WB", self.auto_wb), 4, 0)
-        g.addWidget(button("Recalc", self.recalc), 4, 1)
-        g.addWidget(button("Reset WB", self.reset_wb), 4, 2)
+        p4 = panel(); g = QGridLayout(p4); g.setContentsMargins(14, 10, 14, 10)
+        g.setVerticalSpacing(4); g.setHorizontalSpacing(10); g.setColumnStretch(1, 1)
+        cmy = [("c", "Cyan", "#E8251F", "#29ABE2", "Right: more cyan. Left: more red (C / Shift+C)"),
+               ("m", "Magenta", "#139A3B", "#ED1E79", "Right: more magenta. Left: more green (M / Shift+M)"),
+               ("y", "Yellow", "#1A3FF0", "#FFF200", "Right: more yellow. Left: more blue (Y / Shift+Y)")]
+        for row, (attr, name, low, high, tip) in enumerate(cmy):
+            self._slider_row(g, row, attr, name, (low, high), tip)
+        btns = QHBoxLayout(); btns.setSpacing(8)
+        for text, slot in (("Auto WB", self.auto_wb), ("Recalc", self.recalc), ("Reset WB", self.reset_wb)):
+            btns.addWidget(button(text, slot))
+        g.setRowMinimumHeight(3, 4)
+        g.addLayout(btns, 4, 0, 1, 3)
         self.cmy_panel = p4
         side.addWidget(p4)
 
@@ -4424,7 +4655,8 @@ class MainWindow(QMainWindow):
             f"<td style='white-space:nowrap'><b>Claude</b> by Anthropic</td></tr></table>"
             f"<p style='margin-top:10px;color:{MUTED}'>Inspired by Filmomat SmartConvert and the Fuji&nbsp;Frontier.<br>"
             f"Built with Qt for Python, LibRaw/rawpy, NumPy, tifffile and Pillow.<br>"
-            f"MIT License.</p>")
+            f"Free software under the GNU GPL v3 or later: "
+            f"<a href='https://github.com/{REPO}'>source code</a>.</p>")
         whats_new = box.addButton("What's New", QMessageBox.ButtonRole.ActionRole)
         check = box.addButton("Check for Updates", QMessageBox.ButtonRole.ActionRole)
         unins = box.addButton("Uninstall…", QMessageBox.ButtonRole.ActionRole)
@@ -4480,30 +4712,57 @@ class MainWindow(QMainWindow):
         box.setText(f"<table>{rows}</table>")
         box.exec()
 
-    def _stepper(self, g, col, attr, name, plus_color=None, minus_color=None, plus_text="#000"):
+    LABEL_W = 84     # adjustment labels: one column width in every panel
+    ROW_H = 28
+
+    DEFAULTS = {"contrast": 1.0, "density": 1.0, "saturation": 1.0, "tone": 0.0, "c": 1.0, "m": 1.0, "y": 1.0}
+
+    def _slider_row(self, g, row, attr, name, colors=None, tip="", label_color=None):
+        """Label | slider | typed value, for one adjustment."""
         lab = QLabel(name)
-        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        g.addWidget(lab, 0, col)
-        step = self.STEPS[attr][0]
-        bp = button("+", lambda: self.step(attr, +step), "step")
-        bm = button("–", lambda: self.step(attr, -step), "step")
-        for b in (bp, bm):
-            b.setAutoRepeat(True)
-            b.setAutoRepeatDelay(350)
-            b.setAutoRepeatInterval(60)
-        if plus_color:
-            bp.setStyleSheet(f"QPushButton#step{{background:{plus_color};color:{plus_text};"
-                             f"border-color:{plus_color};}} QPushButton#step:hover{{border-color:#fff;}}")
-            bm.setStyleSheet(f"QPushButton#step{{background:{minus_color};color:#fff;"
-                             f"border-color:{minus_color};}} QPushButton#step:hover{{border-color:#fff;}}")
+        lab.setFixedWidth(self.LABEL_W)
+        lab.setFixedHeight(self.ROW_H)
+        if label_color:
+            lab.setStyleSheet(f"color:{label_color};")
+        _, lo, hi = self.STEPS[attr]
+        sl = AdjustSlider(lo, hi, self.DEFAULTS[attr], colors)
+        sl.setToolTip(tip + ("\n" if tip else "") + "Drag (Shift for fine), click the track to jump, "
+                      "double-click to reset")
+        sl.pressed.connect(lambda a=attr: self._slider_pressed(a))
+        sl.moved.connect(lambda v, a=attr: self._slider_moved(a, v))
+        sl.reset.connect(lambda a=attr: self.set_value(a, f"{self.DEFAULTS[a]:g}"))
         val = ValueEdit(lambda txt, a=attr: self.set_value(a, txt))
-        val.setFixedWidth(64)
-        val.setToolTip(f"Click to type a value ({self.STEPS[attr][1]:g} to {self.STEPS[attr][2]:g})")
+        val.setFixedWidth(58)
+        val.setFixedHeight(self.ROW_H)
+        val.setToolTip(f"Click to type a value ({lo:g} to {hi:g})")
         self.value_labels[attr] = val
-        self.stepper_widgets[attr] = [lab, bp, val, bm]
-        g.addWidget(bp, 1, col, Qt.AlignmentFlag.AlignCenter)
-        g.addWidget(val, 2, col, Qt.AlignmentFlag.AlignCenter)
-        g.addWidget(bm, 3, col, Qt.AlignmentFlag.AlignCenter)
+        self.sliders[attr] = sl
+        self.stepper_widgets[attr] = [lab, sl, val]
+        g.addWidget(lab, row, 0)
+        g.addWidget(sl, row, 1)
+        g.addWidget(val, row, 2)
+
+    def _slider_frame(self, attr):
+        f = self._ready_frame()
+        if not f:
+            return None
+        bw = f.params.mode == "bw"
+        if (attr == "tone" and not bw) or (bw and attr in ("saturation", "c", "m", "y")):
+            return None
+        return f
+
+    def _slider_pressed(self, attr):
+        f = self._slider_frame(attr)
+        if f:
+            self._push_undo([f])           # one undo step per drag
+
+    def _slider_moved(self, attr, v):
+        f = self._slider_frame(attr)
+        if not f:
+            return
+        setattr(f.params, attr, v)
+        self.value_labels[attr].show_value(f"{v:+.2f}" if attr == "tone" and v else f"{v:.2f}")
+        self.schedule_refresh()
 
     # ---------- helpers ----------
     def current(self) -> Frame | None:
@@ -4595,6 +4854,8 @@ class MainWindow(QMainWindow):
         for attr, lab in self.value_labels.items():
             v = getattr(p, attr)
             lab.show_value(f"{v:+.2f}" if attr == "tone" and v else f"{v:.2f}")
+            self.sliders[attr].set_value(v)
+            self.sliders[attr].setEnabled(f is not None and f.ready)
         mode = p.mode if f else self.default_mode
         self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex([m for m, _ in MODES].index(mode))
@@ -4618,6 +4879,8 @@ class MainWindow(QMainWindow):
         self.del_btn.setText(f"Delete {nsel} Images…" if nsel > 1 else "Delete Image…")
         self.del_btn.setEnabled(bool(self.frames))
         a = p.angle
+        self.angle_slider.set_value(a)
+        self.angle_slider.setEnabled(f is not None and f.ready)
         self.angle_label.show_value("0.0°" if not a else
                                     f"{a:+.1f}°" if round(a, 1) == round(a, 2) else f"{a:+.2f}°")
         for combo, val in ((self.look, p.look), (self.dust, p.dust)):
@@ -5197,6 +5460,25 @@ class MainWindow(QMainWindow):
             self.schedule_refresh()
 
     # ---------- straighten / look / exposure / dust ----------
+    def _angle_pressed(self):
+        f = self._ready_frame()
+        if f:
+            self._push_undo([f])
+            self._angle_drag = f
+
+    def _angle_moved(self, v):
+        f = getattr(self, "_angle_drag", None)
+        if f is None or f is not self.current():
+            return
+        f.params.angle = v
+        self.angle_label.show_value("0.0°" if not v else f"{v:+.1f}°")
+        self.schedule_refresh()               # preview turns live; crop and levels follow on release
+
+    def _angle_released(self):
+        f, self._angle_drag = getattr(self, "_angle_drag", None), None
+        if f is not None and f in self.frames:
+            self._after_geometry(f)
+
     def step_angle(self, delta):
         f = self._ready_frame()
         if not f:
@@ -5212,7 +5494,7 @@ class MainWindow(QMainWindow):
         p = f.params
         a = auto_straighten_angle(orient(geom_source(f), p.rot, p.mirror))
         if a is None:
-            self.status("No clear film edge to straighten against — use – / + (or , and .)")
+            self.status("No clear film edge to straighten against — drag the Straighten slider (or press , and .)")
             return
         self._push_undo([f])
         p.angle = a
@@ -6207,7 +6489,9 @@ class MainWindow(QMainWindow):
             self.crop_btn.setText("Apply Crop")
             self.aspect.setVisible(True)
             self.crop_cancel.setVisible(True)
-            self.status("Drag to draw a crop, drag inside it to move. Return applies (and recalculates colour), Esc cancels.")
+            self.status("Drag the edges or corners to crop, drag inside to move (Shift keeps the shape, "
+                        f"{'Option' if sys.platform == 'darwin' else 'Alt'} resizes from the centre). "
+                        "Return or double-click applies, Esc cancels.", 0)
         else:
             self._push_undo([f])
             f.params.crop = self.view.crop
@@ -6224,6 +6508,8 @@ class MainWindow(QMainWindow):
     def _end_crop(self):
         self.crop_mode = False
         self.view.crop_mode = False
+        self.view.setCursor(Qt.CursorShape.ArrowCursor)
+        self.statusBar().clearMessage()
         self.crop_btn.setText("Edit Crop")
         self.aspect.setVisible(False)
         self.crop_cancel.setVisible(False)

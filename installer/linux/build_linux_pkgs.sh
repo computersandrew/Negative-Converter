@@ -98,7 +98,7 @@ Description: Film negative converter for camera scans
  negatives and slides into balanced positives, with Frontier-style
  adjustments, auto crop, dust removal and batch export.
  Made by Andrew Dieu, ECSE '29, for the RPI Photo Club, with a little help
- from Claude by Anthropic. MIT licensed.
+ from Claude by Anthropic. Licensed under the GNU GPL v3 or later.
 CTL
 cat > "$DR/DEBIAN/postinst" <<'POST'
 #!/bin/sh
@@ -124,7 +124,7 @@ Name:           negative-converter
 Version:        $VERSION
 Release:        1
 Summary:        Film negative converter for camera scans
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://github.com/computersandrew/Negative-Converter
 BuildArch:      $ARCH
 AutoReqProv:    no
@@ -138,7 +138,7 @@ Converts camera scans (RAW or TIFF) of colour negatives, black-and-white
 negatives and slides into balanced positives, with Frontier-style
 adjustments, auto crop, dust removal and batch export.
 Made by Andrew Dieu, ECSE '29, for the RPI Photo Club, with a little help
-from Claude by Anthropic. MIT licensed.
+from Claude by Anthropic. Licensed under the GNU GPL v3 or later.
 
 %install
 mkdir -p %{buildroot}

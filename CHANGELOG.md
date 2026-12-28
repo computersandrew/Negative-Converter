@@ -3,6 +3,25 @@
 All notable changes to Negative Converter. Newest first.
 Versions follow *major.minor.patch*. Bump `APP_VERSION` in `negconvert.py` and add a section here for each release.
 
+## 1.4.8 — 2026-12-28
+
+### Changed
+- **Sliders instead of + / – buttons.** Contrast, Density, Saturation (Tone in Black & White), the colour controls and Straighten are now sliders, with the typed value beside each.
+  - Neutral (1.00, or 0 for Tone and Straighten) sits in the middle of every slider, marked with a tick; each half covers its own side of the range, and the handle catches briefly at neutral.
+  - Drag the handle, or click the track to jump there; **Shift** drags five times finer; **double-click** resets to neutral. A whole drag is one undo step.
+  - The colour sliders are now labelled **Cyan, Magenta, Yellow** and show their two colours along the track (red–cyan, green–magenta, blue–yellow): drag right to add the named colour.
+  - Straighten turns the picture live while you drag and re-crops when you let go. **Auto** is now **Auto Level**, next to Mirror.
+  - Keyboard shortcuts, typed values and panel scrolling work as before (the sliders ignore the scroll wheel, so scrolling the panel can't nudge a setting).
+- **Cropping is done with handles now.** Edit Crop shows the current crop with a handle on each corner and side. Drag any edge (anywhere along it) to move that side, a corner to move two sides, or the inside to move the box. The pointer shows what you're about to grab.
+  - **Shift** keeps the box's shape; **Option** (Mac) / **Alt** resizes from the centre.
+  - With an aspect ratio chosen, dragging an edge or corner keeps that ratio (landscape or portrait, matching the box) and stays inside the image.
+  - **Double-click inside the box** applies the crop, as Return does.
+  - Dragging outside the box still draws a new one, and so does dragging anywhere on an uncropped frame.
+- **Licence: Negative Converter is now free software under the GNU GPL v3 or later.** You can still use, copy, change and share it freely; a modified version that's shared must stay open source under the same licence. Versions up to 1.4.7 remain under the MIT licence. The full text is in `LICENSE` and on the installers' licence page.
+
+### Fixed
+- The installers' licence page no longer says the app never touches your scans: Delete (1.4.7) moves them to the Trash. Send2Trash and certifi were added to the third-party list.
+
 ## 1.4.7 — 2026-12-14
 
 ### Added

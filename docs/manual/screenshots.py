@@ -35,7 +35,7 @@ SHOTS = WORK / "shots"
 for d in (SCANS, TETHER, SHOTS):
     d.mkdir(parents=True)
 for f in sorted(os.listdir(SRC)):
-    if not f.startswith(".") and os.path.isfile(os.path.join(SRC, f)):
+    if not f.startswith(".") and not f.endswith(".negconv.json") and os.path.isfile(os.path.join(SRC, f)):
         shutil.copy(os.path.join(SRC, f), SCANS)
 
 # a big virtual screen (so dialogs lay out as on a real display), drawn at 2x

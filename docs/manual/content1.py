@@ -175,9 +175,9 @@ def part1():
         ["7", "Edit Crop, Before / After", "Draw or adjust the crop; compare with and without your edits."],
         ["8", "Image buttons", "Add, Clear, Skip, Watch Folder, Reset Settings, Reset All, Copy and Paste "
          "Settings, Delete."],
-        ["9", "Rotation", "Rotate left / right, mirror, and straighten in 0.1° steps or automatically."],
-        ["10", "Tone", "Contrast, Density, Saturation (Tone in black &amp; white) and the Look menu."],
-        ["11", "Colour", "C / M / Y filtration, Auto WB, Recalc and Reset WB."],
+        ["9", "Rotation", "Rotate left / right, mirror, Auto Level, and the Straighten slider."],
+        ["10", "Tone", "Contrast, Density and Saturation sliders (Tone in black &amp; white), and the Look menu."],
+        ["11", "Colour", "Cyan / Magenta / Yellow sliders, Auto WB, Recalc and Reset WB."],
         ["12", "Options", "Auto Crop, Auto Exposure, Fix Lens Falloff, Fix Distortion, Dust, Spot Heal, Roll "
          "Analysis, Pick Film Base and Show Thumbnails."],
         ["13", "Navigate &amp; export", "Previous / Next, Export Selection, Export All and Contact Sheet. These stay "
@@ -310,7 +310,7 @@ def part1():
                "in a fixed order, and none of them throws image information away until export.", "lead"))
     s.append(h2("Contrast, Density and Saturation", "ch8-cds"))
     s += table([
-        ["Control", "Keys", "Range (step)", "What it does"],
+        ["Control", "Keys", "Range (key step)", "What it does"],
         ["Contrast", K("Q") + " / " + K("A"), "0.40 – 2.50 (0.05)", "Steepens or flattens the image around the "
          "midtones, so mid-grey stays put."],
         ["Density", K("W") + " / " + K("S"), "0.40 – 1.60 (0.05)", "Like printing time on an enlarger: higher "
@@ -321,24 +321,30 @@ def part1():
         ["C / M / Y", K("C") + " " + K("M") + " " + K("Y") + "<br/>Shift = less", "0.50 – 2.00 (0.01)",
          "Printer-style filtration (below)."],
     ], [0.15, 0.17, 0.22, 0.46])
-    s.append(P("Click a <b>+</b> or <b>–</b> button, or press the key; both repeat when held. Every "
-               "control starts at 1.00 except C / M / Y, which start at the values Auto WB chose."))
+    s.append(P("Each control is a <b>slider</b>. Drag the handle, or click anywhere on the track to jump there; "
+               "hold " + K("Shift") + " while dragging for five times finer movement. The mark in the middle is the "
+               "neutral value (1.00, or 0 for Tone): each half of the track covers its own side of the range, and "
+               "the handle stops briefly at the mark on the way past. <b>Double-click</b> a slider to put it back to "
+               "neutral. The red bar shows how far, and which way, you've moved from neutral. A whole drag is one "
+               "undo step. The keys step by the amount in the table and repeat when held. Every control starts at "
+               "neutral except C / M / Y, which start at the values Auto WB chose."))
     s.append(h2("Typing values", "ch8-type"))
-    s.append(P("Click the number under any control (or the Straighten angle) and type a value. "
+    s.append(P("Click the number beside any slider (or the Straighten angle) and type a value. "
                + K("Return") + " or clicking elsewhere applies it, " + K("Esc") + " cancels. A comma works as the "
                "decimal point, and a value outside the range is set to the nearest limit, with a note in the "
                "status bar. While you're typing, letters go into the box rather than triggering shortcuts."))
     s.append(h2("C / M / Y filtration", "ch8-cmy"))
-    s.append(P("C, M and Y work like the filtration dials on a colour enlarger. " + K("C") + " adds cyan (removes "
-               "red), " + K("M") + " adds magenta (removes green) and " + K("Y") + " adds yellow (removes blue); "
-               "hold Shift for the opposite. Each is applied as a curve through the midtones of its own colour "
+    s.append(P("C, M and Y work like the filtration dials on a colour enlarger. Each slider's track shows its two "
+               "colours: drag <b>Cyan</b> right to add cyan (remove red) or left for more red, <b>Magenta</b> right "
+               "for magenta or left for green, and <b>Yellow</b> right for yellow or left for blue. The keys "
+               "do the same: " + K("C") + ", " + K("M") + " and " + K("Y") + " add, and with Shift they take away. Each is applied as a curve through the midtones of its own colour "
                "layer, so blacks and whites stay neutral while the middle of the image shifts."))
     s += table([
-        ["If the picture looks too…", "Press"],
-        ["Red", K("C") + " (more cyan)"], ["Cyan", K("Shift+C")],
-        ["Green", K("M") + " (more magenta)"], ["Magenta", K("Shift+M")],
-        ["Blue", K("Y") + " (more yellow)"], ["Yellow", K("Shift+Y")],
-    ], [0.5, 0.5], first_bold=False)
+        ["If the picture looks too…", "Slider", "Or press"],
+        ["Red", "Cyan → right", K("C")], ["Cyan", "Cyan ← left", K("Shift+C")],
+        ["Green", "Magenta → right", K("M")], ["Magenta", "Magenta ← left", K("Shift+M")],
+        ["Blue", "Yellow → right", K("Y")], ["Yellow", "Yellow ← left", K("Shift+Y")],
+    ], [0.4, 0.35, 0.25], first_bold=False)
     s.append(h2("Auto WB, Recalc and Reset WB", "ch8-wb"))
     s += bullets([
         "<b>Auto WB</b> (" + K("B") + ") lines up the three colour layers' tone curves through the midtones, which "

@@ -20,6 +20,7 @@ KEYS = [
         ("F", "Flip (mirror)"),
         (",  /  .", "Straighten – / + 0.1°"),
         ("Return", "Edit crop / apply crop"),
+        ("Shift / Option·Alt + drag", "While cropping: keep the shape / resize from the centre"),
         ("Esc", "Cancel crop (or fit the zoom)"),
     ]),
     ("Viewing and tools", [
@@ -54,6 +55,8 @@ KEYS = [
 # The manual's version history, newest first. Add a row for every release:
 # build.py refuses to build without one for the version in negconvert.py.
 HISTORY = [
+    ("1.4.8", "Sliders replace the + / – buttons. Crop by dragging edges and corners (Shift keeps the shape, Option/Alt from the centre); "
+              "double-click applies. Now licensed under the GNU GPL v3 or later."),
     ("1.4.7", "Delete Image: removes scans from the folder to the Trash / Recycle Bin, with their saved edits."),
     ("1.4.6", "Export sizes as buttons (Standard, Large, Full res JPEG or TIFF); several sizes in one pass."),
     ("1.4.5", "RPI Photo Club logo in About and both installers."),
@@ -200,7 +203,9 @@ def part3():
          P("Source code, releases and issues: <b>github.com/computersandrew/Negative-Converter</b>.")],
         [img_flow(I + "logo_small.png", 1.5 * inch)], split=0.75)
     s.append(h2("Licence", "ch20-lic"))
-    s.append(P("Negative Converter is free software under the MIT licence: you may use, copy, modify and "
-               "distribute it, provided the copyright notice and licence text are kept. It comes with no warranty. "
-               "The full licence is shown by the installers and included with the app."))
+    s.append(P("From version 1.4.8 Negative Converter is free software under the <b>GNU General Public "
+               "License, version 3 or later</b>. You may use it for anything, and copy, modify and share it. If you "
+               "share a modified version, you must release its source code under the same licence. It comes with "
+               "no warranty. Versions up to 1.4.7 were released under the MIT licence. The full licence is shown "
+               "by the installers, included with the app, and in the LICENSE file of the source code."))
     return s

@@ -12,8 +12,10 @@ def part2():
                "<b>Mirror</b> (" + K("F") + ") flips the image, for negatives scanned emulsion side up. The crop "
                "follows the image, so you never need to redraw it."))
     s.append(h2("Straighten", "ch9-str"))
-    s.append(P("The <b>–</b> and <b>+</b> buttons beside Straighten (or " + K(",") + " and " + K(".") + ") "
-               "rotate in 0.1° steps, up to 10° either way; click the angle to type one. <b>Auto</b> "
+    s.append(P("The <b>Straighten</b> slider turns the frame up to 10° either way; drag it, holding "
+               + K("Shift") + " for fine control, or use " + K(",") + " and " + K(".") + " for 0.1° steps, or click the "
+               "angle to type one. Double-click the slider for 0°. The picture turns as you drag and is re-cropped "
+               "when you let go. <b>Auto Level</b> "
                "measures the edge of the film against the holder and squares the frame up (up to 6°). With "
                "Auto Crop on, the straightened frame is re-cropped automatically."))
     s.append(h2("Auto Crop", "ch9-ac"))
@@ -35,12 +37,16 @@ def part2():
     s.append(h2("Edit Crop", "ch9-ec"))
     s += side_by_side(
         steps([
-            "Click <b>Edit Crop</b> or press " + K("Return") + ". The whole scan is shown with the current crop.",
-            "Drag on the image to draw a new crop, or drag inside the box to move it.",
-            "Choose an aspect ratio from the menu if you want a fixed shape: Free, 3:2, 4:3, 5:4, 7:6, 1:1, 16:9 "
-            "or XPan.",
-            "Click <b>Apply Crop</b> (" + K("Return") + ") to keep it or <b>Cancel</b> (" + K("Esc") + ").",
-        ]) + [P("Applying a crop re-reads the colour for the new area and keeps your C / M / Y trims on top of it. "
+            "Click <b>Edit Crop</b> or press " + K("Return") + ". The whole scan is shown with the current crop "
+            "and a handle on each corner and side.",
+            "<b>Drag any edge</b> (anywhere along it, not just the handle) to move that side, or <b>a corner</b> to "
+            "move two sides. Drag inside the box to move it. The pointer changes to show what you'll grab.",
+            "Hold " + K("Shift") + " to keep the box's shape, or " + K("Option") + " (Mac) or " + K("Alt") + " to resize from the centre.",
+            "Choose an aspect ratio from the menu for a fixed shape: Free, 3:2, 4:3, 5:4, 7:6, 1:1, 16:9 or XPan. "
+            "Dragging then keeps that ratio, landscape or portrait to match the box.",
+            "Click <b>Apply Crop</b> (" + K("Return") + "), or double-click inside the box, to keep it; "
+            "<b>Cancel</b> (" + K("Esc") + ") leaves the crop as it was.",
+        ]) + [P("To start again, drag outside the box to draw a new one. Applying a crop re-reads the colour for the new area and keeps your C / M / Y trims on top of it. "
                 "A crop you've drawn yourself stays put through Auto Crop, roll frame-size matching and "
                 "distortion corrections.")],
         [img_flow(I + "crop.jpg", TEXT_W * 0.36)], split=0.62)
